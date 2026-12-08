@@ -1,0 +1,28 @@
+[project]
+name = "colabstudio"
+version = "2.0.0"
+description = "Local ComfyUI workbench & 3-layer External API Gateway backed silently by Google Colab"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "httpx>=0.28.0",
+  "websockets>=13.0",
+  "pydantic>=2.9.0",
+  "google-auth>=2.35.0",
+  "google-auth-oauthlib>=1.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+]
+desktop = [
+  "pywebview>=5.3",
+  "pystray>=0.19.5",
+  "pillow>=11.0.0",
+  "pyinstaller>=6.11.0",
+]
+
+[tool.pytest.ini_options]
+addopts = "--basetemp=.pytest_tmp"
