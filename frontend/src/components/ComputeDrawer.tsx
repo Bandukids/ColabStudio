@@ -56,10 +56,10 @@ export const ComputeDrawer: React.FC<ComputeDrawerProps> = ({
   const [cacheLoading, setCacheLoading] = useState(false);
   const [snapBusy, setSnapBusy] = useState<"" | "save" | "restore">("");
 
-  const loadCache = async () => {
+  const loadCache = async (forceRefresh = false) => {
     setCacheLoading(true);
     try {
-      const ov = await hubApi.cacheOverview();
+      const ov = await hubApi.cacheOverview(forceRefresh);
       setCache(ov);
     } catch {
       // ignore offline errors
@@ -69,7 +69,7 @@ export const ComputeDrawer: React.FC<ComputeDrawerProps> = ({
   };
 
   useEffect(() => {
-    if (open) void loadCache();
+    if (open) void loadCache(false);
   }, [open]);
 
   useEffect(() => {
@@ -102,7 +102,7 @@ export const ComputeDrawer: React.FC<ComputeDrawerProps> = ({
     try {
       await hubApi.saveSnapshot();
       onToast("已开始打包 ComfyUI + 插件环境快照并上传至 Google Drive");
-      void loadCache();
+      void loadCache(true);
     } catch (e) {
       onToast(e instanceof Error ? e.message : "制作快照失败", "err");
     } finally {
@@ -358,7 +358,7 @@ export const ComputeDrawer: React.FC<ComputeDrawerProps> = ({
                 <span className="text-xs font-bold text-[var(--text-primary)]">Google Drive 环境缓存</span>
               </div>
               <button
-                onClick={loadCache}
+                onClick={() => void loadCache(true)}
                 disabled={cacheLoading}
                 className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
                 title="刷新缓存状态"

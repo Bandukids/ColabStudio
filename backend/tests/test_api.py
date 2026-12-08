@@ -57,9 +57,20 @@ def test_seed_presets_and_crud(client: TestClient) -> None:
     resp = client.get("/api/presets")
     assert resp.status_code == 200
     items = resp.json()["items"]
-    assert len(items) == 7
+    assert len(items) == 18
     ids = {p["id"] for p in items}
     assert {
+        "preset-z-image-turbo",
+        "preset-qwen-image-21",
+        "preset-krea-2",
+        "preset-minimax-h3-image",
+        "preset-minimax-h3-video",
+        "preset-ltx25-video",
+        "preset-ming3-tts",
+        "preset-yue2-music",
+        "preset-minimax-music-3",
+        "preset-pixal3d",
+        "preset-sam31-seg",
         "preset-studio-starter",
         "preset-flux1-dev-fp8",
         "preset-flux1-schnell-fp8",
@@ -68,6 +79,10 @@ def test_seed_presets_and_crud(client: TestClient) -> None:
         "preset-llamacpp-qwen3",
         "preset-minimal-clean",
     } <= ids
+    # Optional alternative quantizations are persisted with enabled=False
+    z_img = next(p for p in items if p["id"] == "preset-z-image-turbo")
+    assert any(m["enabled"] is True for m in z_img["models"])
+    assert any(m["enabled"] is False for m in z_img["models"])
 
     # Create
     create_resp = client.post(
@@ -141,6 +156,16 @@ def test_url_resolver(client: TestClient) -> None:
     d2 = r2.json()
     assert d2["source"] == "civitai"
     assert d2["engine"] == "aria2c"
+
+    # Official ComfyUI subfolder paths across new HF repos
+    for url, expected_cat in (
+        ("https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors", "diffusion_models"),
+        ("https://huggingface.co/Comfy-Org/YuE2/resolve/main/audio_encoders/sheetsage2_bf16.safetensors", "audio_encoders"),
+        ("https://huggingface.co/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors", "latent_upscale_models"),
+        ("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors", "model_patches"),
+    ):
+        rr = client.post("/api/presets/resolve-url", json={"url": url})
+        assert rr.status_code == 200 and rr.json()["model_type"] == expected_cat
 
 
 def test_notebook_generation_and_inline_agent_integrity(client: TestClient) -> None:

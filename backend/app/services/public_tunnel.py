@@ -29,7 +29,7 @@ import httpx
 import uvicorn
 
 from .. import config
-from .store import get_setting_value
+from .store import get_setting_value, get_settings_values
 
 if str(config.PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(config.PROJECT_ROOT))
@@ -76,16 +76,26 @@ def normalize_custom_public_url(raw: str) -> str:
     return f"{parsed.scheme}://{host}{port_str}{path}"
 
 
+_lan_ip_cache: tuple[float, str] = (0.0, "")
+_cf_bin_cache: tuple[float, str, Path | None] = (0.0, "", None)
+
+
 def _detect_lan_ip() -> str:
+    global _lan_ip_cache
+    now = time.monotonic()
+    if now - _lan_ip_cache[0] < 30.0:
+        return _lan_ip_cache[1]
+    ip = ""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
+            cand = s.getsockname()[0]
+            if cand and not cand.startswith("127."):
+                ip = cand
     except OSError:
         pass
-    return ""
+    _lan_ip_cache = (now, ip)
+    return ip
 
 
 def _find_free_port(host: str, start: int, span: int = 12) -> int:
@@ -137,15 +147,23 @@ def create_public_gateway_app() -> FastAPI:
     return gw
 
 
-def find_local_cloudflared() -> Path | None:
+def find_local_cloudflared(*, use_cache: bool = False) -> Path | None:
+    global _cf_bin_cache
+    data_dir_str = str(config.DATA_DIR)
+    now = time.monotonic()
+    if use_cache and _cf_bin_cache[1] == data_dir_str and (now - _cf_bin_cache[0]) < 10.0:
+        return _cf_bin_cache[2]
     bin_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
     local_bin = config.DATA_DIR / "bin" / bin_name
+    found_path: Path | None = None
     if local_bin.is_file() and local_bin.stat().st_size > 1_000_000:
-        return local_bin
-    found = shutil.which("cloudflared")
-    if found and Path(found).is_file():
-        return Path(found)
-    return None
+        found_path = local_bin
+    else:
+        found = shutil.which("cloudflared")
+        if found and Path(found).is_file():
+            found_path = Path(found)
+    _cf_bin_cache = (now, data_dir_str, found_path)
+    return found_path
 
 
 class PublicGatewayManager:
@@ -538,16 +556,29 @@ class PublicGatewayManager:
                 self._set_tunnel(state="error", url="", error=msg, message=f"公网隧道失败：{msg}")
 
     def status(self) -> dict[str, Any]:
-        from .api_gateway import webhook_secret_status
+        from .api_gateway import _mask_secret
 
+        cfg_vals = get_settings_values(
+            (
+                "api_custom_public_url",
+                "api_tunnel_provider",
+                "api_webhook_secret",
+                "api_tunnel_autostart",
+                "comfy_auto_wake",
+                "api_require_key_local",
+                "cloudflared_tunnel_token",
+                "ngrok_token",
+            )
+        )
         try:
-            custom_pub = normalize_custom_public_url(get_setting_value("api_custom_public_url", ""))
+            custom_pub = normalize_custom_public_url(cfg_vals.get("api_custom_public_url", ""))
         except ValueError:
             custom_pub = ""
-        cfg_provider = (get_setting_value("api_tunnel_provider", "cloudflared") or "cloudflared").strip()
+        cfg_provider = (cfg_vals.get("api_tunnel_provider", "cloudflared") or "cloudflared").strip()
         if cfg_provider not in ("cloudflared", "cloudflared_token", "ngrok"):
             cfg_provider = "cloudflared"
-        has_wh_secret, wh_prefix = webhook_secret_status()
+        raw_wh = cfg_vals.get("api_webhook_secret", "").strip()
+        has_wh_secret, wh_prefix = bool(raw_wh), _mask_secret(raw_wh)
         with self._lock:
             running = self._running
             host = self._host
@@ -570,12 +601,12 @@ class PublicGatewayManager:
                 "lan_url": f"http://{lan_ip}:{port}/v1" if (lan_enabled and lan_ip) else "",
                 "custom_public_url": custom_pub,
                 "v1_custom_public_url": f"{custom_pub}/v1" if custom_pub else "",
-                "tunnel_autostart": get_setting_value("api_tunnel_autostart", "0") == "1",
-                "comfy_auto_wake": get_setting_value("comfy_auto_wake", "1") != "0",
-                "require_key_local": get_setting_value("api_require_key_local", "0") == "1",
-                "cloudflared_installed": find_local_cloudflared() is not None,
-                "has_cf_tunnel_token": bool(get_setting_value("cloudflared_tunnel_token", "").strip()),
-                "has_ngrok_token": bool(get_setting_value("ngrok_token", "").strip()),
+                "tunnel_autostart": cfg_vals.get("api_tunnel_autostart", "0") == "1",
+                "comfy_auto_wake": cfg_vals.get("comfy_auto_wake", "1") != "0",
+                "require_key_local": cfg_vals.get("api_require_key_local", "0") == "1",
+                "cloudflared_installed": find_local_cloudflared(use_cache=True) is not None,
+                "has_cf_tunnel_token": bool(cfg_vals.get("cloudflared_tunnel_token", "").strip()),
+                "has_ngrok_token": bool(cfg_vals.get("ngrok_token", "").strip()),
                 "has_webhook_secret": has_wh_secret,
                 "webhook_secret_prefix": wh_prefix,
                 "tunnel": {

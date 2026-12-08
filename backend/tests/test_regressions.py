@@ -281,3 +281,121 @@ def test_sqlite_high_concurrency_read_write_no_lock_errors(client):
             r.result()
 
     assert not errors, f"SQLite lock/concurrency errors: {errors}"
+
+
+def test_comfy_proxy_immutable_disk_cache_and_view_streaming(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from app import config as cfg
+    from app.services.comfy_proxy import ComfyProxyManager, create_proxy_app
+
+    monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
+    hits: dict[str, int] = {}
+    seen_headers: list[dict[str, str]] = []
+
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            hits[self.path] = hits.get(self.path, 0) + 1
+            seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+            if self.path == "/assets/index-AbCd1234.js":
+                body = b"console.log('immutable-bundle');"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/view?"):
+                body = b"0123456789abcdef"
+                rng = self.headers.get("Range")
+                if rng == "bytes=0-3":
+                    part = body[:4]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", f"bytes 0-3/{len(body)}")
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_a = f"http://127.0.0.1:{srv.server_address[1]}"
+        base_b = f"http://localhost:{srv.server_address[1]}"
+        mgr = ComfyProxyManager()
+        mgr.set_upstream(base_a, "inst-a")
+        proxy_client = TestClient(create_proxy_app(mgr))
+
+        # 1. Cold fetch immutable asset -> populates memory + disk cache
+        r1 = proxy_client.get("/assets/index-AbCd1234.js")
+        assert r1.status_code == 200 and b"immutable-bundle" in r1.content
+        assert hits["/assets/index-AbCd1234.js"] == 1
+
+        # 2. Switch upstream (simulating Colab restart w/ new tunnel URL) -> memory hit
+        mgr.set_upstream(base_b, "inst-b")
+        r2 = proxy_client.get("/assets/index-AbCd1234.js")
+        assert r2.status_code == 200 and r2.content == r1.content
+        assert hits["/assets/index-AbCd1234.js"] == 1
+
+        # 3. Clear memory cache (simulating local app restart) -> persistent disk hit
+        mgr._asset_cache.clear()
+        mgr._asset_cache_bytes = 0
+        r3 = proxy_client.get("/assets/index-AbCd1234.js")
+        assert r3.status_code == 200 and r3.content == r1.content
+        assert hits["/assets/index-AbCd1234.js"] == 1
+
+        # 4. Warmed /view cache returns X-CS-Cache: view-hit without hitting upstream
+        mgr.put_cached_view(f"{base_b}|out.png||output", "image/png", b"cached-png-bytes")
+        rv_hit = proxy_client.get("/view?filename=out.png&type=output")
+        assert rv_hit.status_code == 200
+        assert rv_hit.headers.get("x-cs-cache") == "view-hit"
+        assert rv_hit.content == b"cached-png-bytes"
+
+        # 5. Range request bypasses view cache, streams 206, sends identity encoding
+        rv_rng = proxy_client.get("/view?filename=out.png&type=output", headers={"Range": "bytes=0-3"})
+        assert rv_rng.status_code == 206 and rv_rng.content == b"0123"
+        assert seen_headers[-1].get("accept-encoding") == "identity"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_agent_comfy_ready_flag_and_bounded_head_read(tmp_path):
+    agent_path = Path(__file__).resolve().parents[1] / "agent" / "colab_agent.py"
+    src = agent_path.read_text(encoding="utf-8")
+    # Regression guard: never read full multi-GB model file into RAM during cache validation
+    assert "dl_dest.read_bytes()" not in src
+
+    agent_dir = str(agent_path.parent)
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
+    import colab_agent as ca
+
+    class _FakeProc:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+    ws = tmp_path / "ws"
+    drv = tmp_path / "drv"
+    comfy = ws / "ComfyUI"
+    comfy.mkdir(parents=True, exist_ok=True)
+    state = ca.AgentState(ws, drv, comfy, 8188)
+    state._comfy_proc = _FakeProc()  # type: ignore[assignment]
+    state._probe_comfy_health = lambda: {"ready": False, "queue_running": 0, "queue_pending": 0}  # type: ignore[method-assign]
+    assert state.get_metrics()["comfyui"]["ready"] is False
+    state._probe_comfy_health = lambda: {"ready": True, "queue_running": 0, "queue_pending": 0}  # type: ignore[method-assign]
+    assert state.get_metrics()["comfyui"]["ready"] is True

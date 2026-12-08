@@ -35,12 +35,23 @@ from colab_mcp.colab_mcp_proxy import resolve_httpx_proxy
 from watchdog.watchdog_manager import WatchdogManager
 
 
+_wd_cache_lock = threading.Lock()
+_wd_cache_key: tuple[str, str, str] | None = None
+_wd_cache_inst: WatchdogManager | None = None
+
+
 def _watchdog_mgr() -> WatchdogManager:
-    return WatchdogManager(
-        log_path=config.WATCHDOG_LOG_PATH,
-        pid_path=config.WATCHDOG_PID_PATH,
-        token_path=config.TOKEN_PATH,
-    )
+    global _wd_cache_key, _wd_cache_inst
+    key = (str(config.WATCHDOG_LOG_PATH), str(config.WATCHDOG_PID_PATH), str(config.TOKEN_PATH))
+    with _wd_cache_lock:
+        if _wd_cache_inst is None or _wd_cache_key != key:
+            _wd_cache_inst = WatchdogManager(
+                log_path=config.WATCHDOG_LOG_PATH,
+                pid_path=config.WATCHDOG_PID_PATH,
+                token_path=config.TOKEN_PATH,
+            )
+            _wd_cache_key = key
+        return _wd_cache_inst
 
 STAGES = [
     ("COLD", "待命中", 0),
@@ -58,6 +69,7 @@ class LifecycleManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._state: str = "COLD"
         self._progress: int = 0
         self._message: str = "云端算力待命中（离线零费用）"
@@ -103,6 +115,14 @@ class LifecycleManager:
                 self._snapshot_used = snapshot_used
             self._updated_at = now_iso()
             self._version += 1
+            self._cond.notify_all()
+
+    def wait_for_change(self, seen_version: int, timeout_sec: float = 3.0) -> int:
+        with self._cond:
+            if self._version != seen_version:
+                return self._version
+            self._cond.wait(timeout=max(0.05, timeout_sec))
+            return self._version
 
     @property
     def version(self) -> int:
@@ -146,7 +166,10 @@ class LifecycleManager:
         inst = self._sync_from_existing_instance()
         with self._lock:
             inst_id = self._instance_id or (inst["id"] if inst else "")
-            snap_inst = fetch_instance(inst_id) if inst_id else None
+            if inst is not None and inst.get("id") == inst_id:
+                snap_inst = inst
+            else:
+                snap_inst = fetch_instance(inst_id) if inst_id else None
             metrics = (snap_inst.get("last_metrics") or {}) if snap_inst else {}
             gpu = metrics.get("gpu") or None
             comfy = metrics.get("comfyui") or {}
@@ -337,17 +360,28 @@ class LifecycleManager:
         if instance_id:
             inst = fetch_instance(instance_id)
         if inst is None:
-            for cand_pub in list_instances():
-                cand = fetch_instance(cand_pub["id"])
-                if cand and cand.get("agent_url") and cand.get("status") == "online":
+            online_cands = [
+                cand
+                for cand_pub in list_instances()
+                if cand_pub.get("status") == "online"
+                and (cand := fetch_instance(cand_pub["id"])) is not None
+                and cand.get("agent_url")
+            ]
+            if online_cands:
+                async def _probe_cand(cand: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
                     try:
-                        c = AgentClient(cand["agent_url"], cand["agent_token"], timeout=8.0)
-                        m = await c.metrics()
+                        c = AgentClient(cand["agent_url"], cand["agent_token"], timeout=6.0)
+                        return cand, await c.metrics()
+                    except Exception:
+                        update_instance_status(cand["id"], "offline")
+                        return cand, None
+
+                results = await asyncio.gather(*(_probe_cand(c) for c in online_cands))
+                for cand, m in results:
+                    if m is not None:
                         update_instance_metrics(cand["id"], m)
                         inst = fetch_instance(cand["id"])
                         break
-                    except Exception:
-                        update_instance_status(cand["id"], "offline")
 
         # 1. Reuse existing remote Colab MCP GPU runtime if present, else allocate (with HIGHMEM fallback)
         if inst is None:
@@ -455,10 +489,10 @@ class LifecycleManager:
         _check_cancel()
 
         client = AgentClient(inst["agent_url"], inst["agent_token"], timeout=20.0)
-        # Fresh trycloudflare.com / lhr.life subdomains often need 5-20s for DNS & edge registration.
+        # Fresh trycloudflare.com / lhr.life subdomains often need 2-15s for DNS & edge registration.
         metrics: dict[str, Any] | None = None
         last_m_err: Exception | None = None
-        for warmup_attempt in range(8):
+        for warmup_attempt in range(12):
             _check_cancel()
             try:
                 metrics = await client.metrics()
@@ -467,7 +501,7 @@ class LifecycleManager:
                 last_m_err = exc
                 if warmup_attempt == 0:
                     self._set(progress=38, message="隧道已创建，等待公网 DNS 生效并握手 Agent...")
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(min(1.6, 0.5 + warmup_attempt * 0.2))
         if metrics is None:
             assert last_m_err is not None
             raise last_m_err
@@ -508,7 +542,7 @@ class LifecycleManager:
                     deadline = time.time() + 360.0
                     while time.time() < deadline:
                         _check_cancel()
-                        await asyncio.sleep(2.5)
+                        await asyncio.sleep(1.0)
                         st = await client.snapshot_status()
                         pct = float(st.get("progress") or 0)
                         self._set(
@@ -524,23 +558,24 @@ class LifecycleManager:
             except Exception as exc:
                 self._set(message=f"Drive 快照跳过（{exc}），改用标准安装")
 
-        # 4. Install ComfyUI if still not installed
-        metrics = await client.metrics()
-        update_instance_metrics(inst["id"], metrics)
-        comfy = metrics.get("comfyui") or {}
+        # 4. Install ComfyUI if still not installed (skip redundant /metrics when snapshot just succeeded)
+        if not restored_ok and not comfy.get("installed"):
+            metrics = await client.metrics()
+            update_instance_metrics(inst["id"], metrics)
+            comfy = metrics.get("comfyui") or {}
         if not restored_ok and not comfy.get("installed"):
             _check_cancel()
             self._set(
                 state="SYNCING_DEPS",
                 progress=60,
-                message="正在安装 ComfyUI 核心程序与依赖（首次约 1–2 分钟）...",
+                message="正在安装 ComfyUI 核心程序与依赖（uv 极速安装中）...",
             )
             if not comfy.get("installing"):
                 await client.request("POST", "/comfy/install", {"auto_start": False})
             deadline = time.time() + 420.0
             while time.time() < deadline:
                 _check_cancel()
-                await asyncio.sleep(3.0)
+                await asyncio.sleep(1.2)
                 metrics = await client.metrics()
                 update_instance_metrics(inst["id"], metrics)
                 comfy = metrics.get("comfyui") or {}
@@ -561,7 +596,7 @@ class LifecycleManager:
             deadline = time.time() + 360.0
             while time.time() < deadline:
                 _check_cancel()
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(1.0)
                 ns = await client.request("GET", "/nodes/status")
                 sync_info = ns.get("sync") or {}
                 if not sync_info.get("running"):
@@ -585,6 +620,7 @@ class LifecycleManager:
                 except Exception:
                     drive_models = []
             by_name = {m["filename"].lower(): m for m in drive_models}
+            drive_pulls: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []
             fallback_batch = []
             for rm in required_models:
                 fname = str(rm.get("filename") or "").strip()
@@ -593,11 +629,8 @@ class LifecycleManager:
                     continue
                 hit = by_name.get(fname.lower())
                 if hit and short_tok:
-                    try:
-                        await client.pull_drive_model(hit["id"], cat, fname, short_tok)
-                        continue
-                    except Exception:
-                        pass
+                    drive_pulls.append((hit, cat, fname, rm))
+                    continue
                 if rm.get("url"):
                     fallback_batch.append(
                         {
@@ -608,6 +641,28 @@ class LifecycleManager:
                             "engine": "auto",
                         }
                     )
+            if drive_pulls:
+                sem = asyncio.Semaphore(3)
+
+                async def _pull_one(item_tuple: tuple[dict[str, Any], str, str, dict[str, Any]]) -> None:
+                    hit, cat, fname, rm = item_tuple
+                    async with sem:
+                        try:
+                            await client.pull_drive_model(hit["id"], cat, fname, short_tok)
+                            return
+                        except Exception:
+                            if rm.get("url"):
+                                fallback_batch.append(
+                                    {
+                                        "url": rm["url"],
+                                        "filename": fname,
+                                        "model_type": cat,
+                                        "storage_strategy": "local_ssd",
+                                        "engine": "auto",
+                                    }
+                                )
+
+                await asyncio.gather(*(_pull_one(t) for t in drive_pulls))
             if fallback_batch:
                 tokens = {
                     "hf_token": get_setting_value("hf_token") or "",
@@ -639,7 +694,7 @@ class LifecycleManager:
         deadline = time.time() + 180.0
         while time.time() < deadline:
             _check_cancel()
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(0.9)
             metrics = await client.metrics()
             update_instance_metrics(inst["id"], metrics)
             comfy = metrics.get("comfyui") or {}

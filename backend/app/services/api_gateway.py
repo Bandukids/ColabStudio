@@ -33,6 +33,7 @@ from .comfy_proxy import proxy_manager
 from .gallery_store import (
     detect_mime,
     get_gallery_item,
+    get_gallery_items_bulk,
     media_file_path,
     save_gallery_item,
     summarize_prompt_meta,
@@ -152,33 +153,32 @@ def verify_api_key(raw_key: str) -> dict[str, Any]:
             "SELECT id, name, key_prefix, key_hash, enabled, rate_limit_rpm FROM api_keys WHERE key_hash=?",
             (digest,),
         ).fetchone()
-    if not row or not hmac.compare_digest(str(row["key_hash"]), digest):
-        raise HTTPException(
-            status_code=401,
-            detail="API Key 无效或已删除",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    if not bool(row["enabled"]):
-        raise HTTPException(status_code=403, detail="该 API Key 已被停用")
-
-    # Sliding-window per-minute rate limit
-    kid = str(row["id"])
-    limit = max(1, int(row["rate_limit_rpm"] or 60))
-    now_m = time.monotonic()
-    with _rate_lock:
-        bucket = _rate_buckets[kid]
-        while bucket and now_m - bucket[0] >= 60.0:
-            bucket.popleft()
-        if len(bucket) >= limit:
-            retry_after = max(1, int(60.0 - (now_m - bucket[0])))
+        if not row or not hmac.compare_digest(str(row["key_hash"]), digest):
             raise HTTPException(
-                status_code=429,
-                detail=f"超出 API Key 速率限制 ({limit} req/min)",
-                headers={"Retry-After": str(retry_after)},
+                status_code=401,
+                detail="API Key 无效或已删除",
+                headers={"WWW-Authenticate": "Bearer"},
             )
-        bucket.append(now_m)
+        if not bool(row["enabled"]):
+            raise HTTPException(status_code=403, detail="该 API Key 已被停用")
 
-    with get_conn() as conn:
+        # Sliding-window per-minute rate limit
+        kid = str(row["id"])
+        limit = max(1, int(row["rate_limit_rpm"] or 60))
+        now_m = time.monotonic()
+        with _rate_lock:
+            bucket = _rate_buckets[kid]
+            while bucket and now_m - bucket[0] >= 60.0:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                retry_after = max(1, int(60.0 - (now_m - bucket[0])))
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"超出 API Key 速率限制 ({limit} req/min)",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            bucket.append(now_m)
+
         conn.execute(
             "UPDATE api_keys SET request_count = request_count + 1, last_used_at = ? WHERE id = ?",
             (now_iso(), kid),
@@ -794,50 +794,66 @@ def _update_job(job_id: str, **fields: Any) -> None:
         conn.execute(f"UPDATE hub_runs SET {cols} WHERE id=?", vals)
 
 
+_JOB_LIST_COLS = (
+    "id, app_id, app_name, instance_id, prompt_id, state, progress, "
+    "step_current, step_total, message, params_json, output_ids_json, error, "
+    "webhook_url, source, (raw_prompt_json != '') AS has_raw_prompt, "
+    "idempotency_key, webhook_status, webhook_attempts, webhook_error, "
+    "api_key_name, finished_at, retry_of, created_at, updated_at"
+)
+
+
 def format_job(
     row: Any,
     *,
     base_url: str = "",
     sign_urls: bool = False,
     include_base64: bool = False,
+    gallery_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     d = dict(row)
-    raw_prompt_str = str(d.pop("raw_prompt_json", "") or "")
+    if "raw_prompt_json" in d:
+        has_raw_prompt = bool(str(d.pop("raw_prompt_json", "") or ""))
+    else:
+        has_raw_prompt = bool(d.pop("has_raw_prompt", False))
     d.pop("idempotency_scope", None)
     d.pop("idempotency_hash", None)
     d["params"] = _safe_json(d.pop("params_json", "{}"), {})
     out_ids = _safe_json(d.pop("output_ids_json", "[]"), [])
     d["output_ids"] = out_ids if isinstance(out_ids, list) else []
     outputs: list[dict[str, Any]] = []
+    if d["output_ids"]:
+        resolved_map = gallery_map if gallery_map is not None else get_gallery_items_bulk([str(o) for o in d["output_ids"]])
+    else:
+        resolved_map = {}
     for oid in d["output_ids"]:
-        try:
-            it = get_gallery_item(str(oid), include_graphs=False)
-            if base_url:
-                file_url = (
-                    sign_file_url(base_url, it["id"])
-                    if sign_urls
-                    else f"{base_url.rstrip('/')}/v1/files/{it['id']}"
-                )
-            else:
-                file_url = f"/v1/files/{it['id']}"
-            rec: dict[str, Any] = {
-                "id": it["id"],
-                "filename": it["filename"],
-                "mime": it["mime"],
-                "kind": it["kind"],
-                "width": it["width"],
-                "height": it["height"],
-                "bytes": it["bytes"],
-                "seed": it["seed"],
-                "url": file_url,
-            }
-            if include_base64:
-                fp = media_file_path(it["sha256"], it["mime"])
-                if fp.is_file() and fp.stat().st_size <= MAX_REMOTE_IMAGE_BYTES:
-                    rec["b64_json"] = base64.b64encode(fp.read_bytes()).decode("ascii")
-            outputs.append(rec)
-        except HTTPException:
-            pass
+        it = resolved_map.get(str(oid))
+        if not it:
+            continue
+        if base_url:
+            file_url = (
+                sign_file_url(base_url, it["id"])
+                if sign_urls
+                else f"{base_url.rstrip('/')}/v1/files/{it['id']}"
+            )
+        else:
+            file_url = f"/v1/files/{it['id']}"
+        rec: dict[str, Any] = {
+            "id": it["id"],
+            "filename": it["filename"],
+            "mime": it["mime"],
+            "kind": it["kind"],
+            "width": it["width"],
+            "height": it["height"],
+            "bytes": it["bytes"],
+            "seed": it["seed"],
+            "url": file_url,
+        }
+        if include_base64:
+            fp = media_file_path(it["sha256"], it["mime"])
+            if fp.is_file() and fp.stat().st_size <= MAX_REMOTE_IMAGE_BYTES:
+                rec["b64_json"] = base64.b64encode(fp.read_bytes()).decode("ascii")
+        outputs.append(rec)
     d["outputs"] = outputs
     d["workflow_id"] = d.get("app_id", "")
     d["workflow_name"] = d.get("app_name", "")
@@ -861,7 +877,7 @@ def format_job(
     )
     d["duration_ms"] = max(0, int((end_dt - created_dt).total_seconds() * 1000)) if created_dt else 0
     is_terminal = d.get("state") in ("done", "failed", "stopped")
-    d["can_retry"] = bool(is_terminal and (d["workflow_id"] != "raw" or bool(raw_prompt_str)))
+    d["can_retry"] = bool(is_terminal and (d["workflow_id"] != "raw" or has_raw_prompt))
     return d
 
 
@@ -873,7 +889,7 @@ def get_job(
     include_base64: bool = False,
 ) -> dict[str, Any]:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM hub_runs WHERE id=?", (job_id,)).fetchone()
+        row = conn.execute(f"SELECT {_JOB_LIST_COLS} FROM hub_runs WHERE id=?", (job_id,)).fetchone()
     if not row:
         raise HTTPException(404, f"任务不存在：{job_id}")
     return format_job(row, base_url=base_url, sign_urls=sign_urls, include_base64=include_base64)
@@ -892,10 +908,18 @@ def list_jobs(*, workflow_id: str = "", state: str = "", limit: int = 40, base_u
     params.append(max(1, min(limit, 200)))
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM hub_runs {where} ORDER BY created_at DESC LIMIT ?",
+            f"SELECT {_JOB_LIST_COLS} FROM hub_runs {where} ORDER BY created_at DESC LIMIT ?",
             params,
         ).fetchall()
-    return [format_job(r, base_url=base_url) for r in rows]
+    all_out_ids: list[str] = []
+    for r in rows:
+        raw_ids = r["output_ids_json"]
+        if raw_ids and raw_ids != "[]":
+            parsed = _safe_json(raw_ids, [])
+            if isinstance(parsed, list):
+                all_out_ids.extend(str(o) for o in parsed if o)
+    gallery_map = get_gallery_items_bulk(all_out_ids) if all_out_ids else {}
+    return [format_job(r, base_url=base_url, gallery_map=gallery_map) for r in rows]
 
 
 def cancel_job(job_id: str) -> dict[str, Any]:
@@ -1406,108 +1430,120 @@ def _execute_job_thread(
 
             deadline = time.time() + 1800.0
             miss_count = 0
-            while time.time() < deadline:
-                if _is_job_cancelled(job_id):
-                    return
-                lp = proxy_manager.status().get("live_progress") or {}
-                if lp.get("prompt_id") == prompt_id and lp.get("max", 0) > 0:
-                    val, mx = int(lp["value"]), int(lp["max"])
-                    pct = round(min(96.0, 30.0 + (val / mx) * 65.0), 1)
-                    _update_job(
-                        job_id,
-                        progress=pct,
-                        step_current=val,
-                        step_total=mx,
-                        message=f"正在采样 Step {val}/{mx}...",
-                    )
-                try:
-                    hr = client.get(f"{upstream}/history/{prompt_id}", timeout=15.0)
-                    if hr.status_code == 200:
-                        hdata = hr.json()
-                        record = hdata.get(prompt_id) if isinstance(hdata, dict) else None
-                        if isinstance(record, dict):
-                            st_str = str((record.get("status") or {}).get("status_str") or "")
-                            if st_str == "error":
-                                emsg = _format_comfy_error(record)
-                                _update_job(job_id, state="failed", error=emsg, message=emsg)
-                                return
-                            outputs_map = record.get("outputs") or {}
-                            saved_ids: list[str] = []
-                            for node_out in outputs_map.values():
-                                if not isinstance(node_out, dict):
-                                    continue
-                                for bucket in ("images", "videos", "gifs"):
-                                    for entry in node_out.get(bucket) or []:
-                                        if not isinstance(entry, dict) or not entry.get("filename"):
-                                            continue
-                                        if entry.get("type") == "temp":
-                                            continue
-                                        qs = urlencode(
-                                            {
-                                                "filename": entry["filename"],
-                                                "subfolder": entry.get("subfolder") or "",
-                                                "type": entry.get("type") or "output",
-                                            }
-                                        )
-                                        vr = client.get(f"{upstream}/view?{qs}", timeout=120.0)
-                                        if vr.status_code == 200 and vr.content:
-                                            gallery_src = "api" if source in ("api", "openai", "raw") else source
-                                            saved = save_gallery_item(
-                                                vr.content,
-                                                filename=entry["filename"],
-                                                source=gallery_src,
-                                                app_id=workflow_id,
-                                                app_name=workflow_name,
-                                                prompt_id=prompt_id,
-                                                prompt_summary=prompt_summary,
-                                                seed=resolved_seed,
-                                                workflow=workflow_graph,
-                                                prompt=compiled,
+            poll_round = 0
+            done_evt = proxy_manager.get_prompt_done_event(prompt_id) if prompt_id else None
+            try:
+                while time.time() < deadline:
+                    if _is_job_cancelled(job_id):
+                        return
+                    lp = proxy_manager.status().get("live_progress") or {}
+                    if lp.get("prompt_id") == prompt_id and lp.get("max", 0) > 0:
+                        val, mx = int(lp["value"]), int(lp["max"])
+                        pct = round(min(96.0, 30.0 + (val / mx) * 65.0), 1)
+                        _update_job(
+                            job_id,
+                            progress=pct,
+                            step_current=val,
+                            step_total=mx,
+                            message=f"正在采样 Step {val}/{mx}...",
+                        )
+                    poll_round += 1
+                    try:
+                        hr = client.get(f"{upstream}/history/{prompt_id}", timeout=15.0)
+                        if hr.status_code == 200:
+                            hdata = hr.json()
+                            record = hdata.get(prompt_id) if isinstance(hdata, dict) else None
+                            if isinstance(record, dict):
+                                st_str = str((record.get("status") or {}).get("status_str") or "")
+                                if st_str == "error":
+                                    emsg = _format_comfy_error(record)
+                                    _update_job(job_id, state="failed", error=emsg, message=emsg)
+                                    return
+                                outputs_map = record.get("outputs") or {}
+                                saved_ids: list[str] = []
+                                for node_out in outputs_map.values():
+                                    if not isinstance(node_out, dict):
+                                        continue
+                                    for bucket in ("images", "videos", "gifs"):
+                                        for entry in node_out.get(bucket) or []:
+                                            if not isinstance(entry, dict) or not entry.get("filename"):
+                                                continue
+                                            if entry.get("type") == "temp":
+                                                continue
+                                            qs = urlencode(
+                                                {
+                                                    "filename": entry["filename"],
+                                                    "subfolder": entry.get("subfolder") or "",
+                                                    "type": entry.get("type") or "output",
+                                                }
                                             )
-                                            saved_ids.append(saved["id"])
-                            if saved_ids or (record.get("status") or {}).get("completed"):
-                                if saved_ids and workflow_id != "raw":
-                                    try:
-                                        first = get_gallery_item(saved_ids[0], include_graphs=False)
-                                        if first["kind"] == "image":
-                                            with get_conn() as conn:
-                                                conn.execute(
-                                                    "UPDATE hub_apps SET cover_url=? WHERE id=? AND cover_url='' AND cover_asset=''",
-                                                    (first["url"], workflow_id),
+                                            vr = client.get(f"{upstream}/view?{qs}", timeout=120.0)
+                                            if vr.status_code == 200 and vr.content:
+                                                gallery_src = "api" if source in ("api", "openai", "raw") else source
+                                                saved = save_gallery_item(
+                                                    vr.content,
+                                                    filename=entry["filename"],
+                                                    source=gallery_src,
+                                                    app_id=workflow_id,
+                                                    app_name=workflow_name,
+                                                    prompt_id=prompt_id,
+                                                    prompt_summary=prompt_summary,
+                                                    seed=resolved_seed,
+                                                    workflow=workflow_graph,
+                                                    prompt=compiled,
                                                 )
-                                    except Exception:
-                                        pass
-                                _update_job(
-                                    job_id,
-                                    state="done",
-                                    progress=100,
-                                    output_ids_json=json.dumps(saved_ids),
-                                    message=f"生成完成（{len(saved_ids)} 项，已存入作品库）",
-                                )
-                                return
-                        else:
-                            qr = client.get(f"{upstream}/queue", timeout=10.0)
-                            if qr.status_code == 200:
-                                qd = qr.json() or {}
-                                in_q = any(
-                                    isinstance(row, list) and len(row) >= 2 and str(row[1]) == prompt_id
-                                    for row in (*(qd.get("queue_running") or []), *(qd.get("queue_pending") or []))
-                                )
-                                if not in_q:
-                                    miss_count += 1
-                                    if miss_count >= 3:
-                                        _update_job(
-                                            job_id,
-                                            state="failed",
-                                            error="远端 ComfyUI 队列中已找不到该任务（可能已重启或中断）",
-                                            message="任务已中断",
-                                        )
-                                        return
-                                else:
-                                    miss_count = 0
-                except Exception:
-                    pass
-                time.sleep(1.0)
+                                                saved_ids.append(saved["id"])
+                                if saved_ids or (record.get("status") or {}).get("completed"):
+                                    if saved_ids and workflow_id != "raw":
+                                        try:
+                                            first = get_gallery_item(saved_ids[0], include_graphs=False)
+                                            if first["kind"] == "image":
+                                                with get_conn() as conn:
+                                                    conn.execute(
+                                                        "UPDATE hub_apps SET cover_url=? WHERE id=? AND cover_url='' AND cover_asset=''",
+                                                        (first["url"], workflow_id),
+                                                    )
+                                        except Exception:
+                                            pass
+                                    _update_job(
+                                        job_id,
+                                        state="done",
+                                        progress=100,
+                                        output_ids_json=json.dumps(saved_ids),
+                                        message=f"生成完成（{len(saved_ids)} 项，已存入作品库）",
+                                    )
+                                    return
+                            elif poll_round == 1 or poll_round % 4 == 0 or miss_count > 0:
+                                qr = client.get(f"{upstream}/queue", timeout=10.0)
+                                if qr.status_code == 200:
+                                    qd = qr.json() or {}
+                                    in_q = any(
+                                        isinstance(row, list) and len(row) >= 2 and str(row[1]) == prompt_id
+                                        for row in (*(qd.get("queue_running") or []), *(qd.get("queue_pending") or []))
+                                    )
+                                    if not in_q:
+                                        miss_count += 1
+                                        if miss_count >= 3:
+                                            _update_job(
+                                                job_id,
+                                                state="failed",
+                                                error="远端 ComfyUI 队列中已找不到该任务（可能已重启或中断）",
+                                                message="任务已中断",
+                                            )
+                                            return
+                                    else:
+                                        miss_count = 0
+                    except Exception:
+                        pass
+                    wait_s = 0.35 if poll_round <= 3 else (2.0 if proxy_manager.has_ws_clients() else 1.0)
+                    if done_evt is not None:
+                        if done_evt.wait(timeout=wait_s):
+                            done_evt.clear()
+                    else:
+                        time.sleep(wait_s)
+            finally:
+                if prompt_id:
+                    proxy_manager.clear_prompt_done_event(prompt_id)
             _update_job(job_id, state="failed", error="生成超时（>30 分钟）", message="生成超时")
     except Exception as exc:
         msg = str(exc) or type(exc).__name__

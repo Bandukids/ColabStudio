@@ -6,7 +6,11 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import gzip
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +20,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -29,7 +34,7 @@ from urllib.request import Request, urlopen
 import uuid
 import zipfile
 
-AGENT_VERSION = "2.0.0"
+AGENT_VERSION = "2.1.0"
 
 MODEL_SUBDIRS = [
     "checkpoints",
@@ -38,6 +43,7 @@ MODEL_SUBDIRS = [
     "clip",
     "text_encoders",
     "vae",
+    "vae_approx",
     "loras",
     "controlnet",
     "upscale_models",
@@ -49,6 +55,10 @@ MODEL_SUBDIRS = [
     "sams",
     "embeddings",
     "style_models",
+    "diffusers",
+    "gligen",
+    "hypernetworks",
+    "photomaker",
     "ultralytics",
     "ipadapter",
 ]
@@ -214,14 +224,73 @@ def _extract_hf_repo_and_path(url: str) -> tuple[str, str, str] | None:
 
 def _has_hf_transfer() -> bool:
     try:
-        import importlib.util
-
         return (
             importlib.util.find_spec("huggingface_hub") is not None
-            and importlib.util.find_spec("hf_transfer") is not None
+            and (
+                importlib.util.find_spec("hf_transfer") is not None
+                or importlib.util.find_spec("hf_xet") is not None
+            )
         )
     except Exception:
         return False
+
+
+def _pip_install_requirements(req_files: list[Path]) -> subprocess.CompletedProcess[str] | None:
+    valid = [r for r in req_files if r.exists()]
+    if not valid:
+        return None
+    uv_bin = shutil.which("uv")
+    args: list[str] = []
+    for rf in valid:
+        args.extend(["-r", str(rf)])
+    cmd = (
+        [uv_bin, "pip", "install", "--system", "-q", *args]
+        if uv_bin
+        else [sys.executable, "-m", "pip", "install", "-q", *args]
+    )
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
+def _missing_simple_requirements(req_file: Path) -> bool:
+    """Fast local check via importlib.metadata: returns False when every plain package in requirements.txt is installed."""
+    try:
+        installed = {
+            re.sub(r"[-_.]+", "-", str(d.metadata.get("Name") or "")).lower()
+            for d in importlib.metadata.distributions()
+        }
+        for raw in req_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith(("-", "git+", "http://", "https://")):
+                return True
+            if ";" in line:
+                # Marker expression: play safe and let uv/pip verify only if pkg itself is missing
+                line = line.split(";", 1)[0].strip()
+            m = re.match(r"^([A-Za-z0-9_.-]+)", line)
+            if not m:
+                return True
+            pkg = re.sub(r"[-_.]+", "-", m.group(1)).lower()
+            if pkg not in installed:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _wait_for_binary(bin_name: str, max_wait_sec: float = 20.0) -> str | None:
+    found = shutil.which(bin_name)
+    if found:
+        return found
+    if not Path("/tmp/colabstudio_tools_install.log").exists():
+        return None
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline:
+        found = shutil.which(bin_name)
+        if found:
+            return found
+        time.sleep(0.4)
+    return shutil.which(bin_name)
 
 
 def _sanitize_filename(name: str) -> str:
@@ -341,6 +410,12 @@ class AgentState:
             "progress": 0,
             "updated_at": _now_iso(),
         }
+        # Short-lived caches to keep /metrics fast under polling (especially with Drive FUSE & nvidia-smi)
+        self._gpu_cache: tuple[float, dict[str, Any]] | None = None
+        self._symlink_cache: tuple[float, int] | None = None
+        self._disk_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        self._llama_bin_cache: tuple[float, str | None] | None = None
+        self._env_fp_cache: dict[str, Any] | None = None
 
         self.log("agent", f"ColabStudio Agent v{AGENT_VERSION} 已启动 (workspace={self.workspace})")
 
@@ -376,20 +451,54 @@ class AgentState:
             return os.path.ismount(drive_mount)
         return self.drive_root.exists()
 
-    def count_symlinks(self) -> int:
+    def _invalidate_symlink_cache(self) -> None:
+        self._symlink_cache = None
+
+    def count_symlinks(self, *, use_cache: bool = True) -> int:
+        now = time.monotonic()
+        if use_cache and self._symlink_cache is not None and (now - self._symlink_cache[0]) < 10.0:
+            return self._symlink_cache[1]
         models_dir = self.comfy_dir / "models"
         if not models_dir.exists():
+            self._symlink_cache = (now, 0)
             return 0
         count = 0
-        try:
-            for root, _dirs, files in os.walk(models_dir):
-                for name in files:
-                    p = Path(root) / name
-                    if p.is_symlink():
-                        count += 1
-        except OSError:
-            pass
+        stack = [str(models_dir)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                count += 1
+                            elif entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        self._symlink_cache = (now, count)
         return count
+
+    def _cached_disk_usage(self, path: Path, ttl_sec: float = 5.0) -> dict[str, Any] | None:
+        key = str(path)
+        now = time.monotonic()
+        hit = self._disk_cache.get(key)
+        if hit is not None and (now - hit[0]) < ttl_sec:
+            return hit[1]
+        val = _safe_disk_usage(path)
+        self._disk_cache[key] = (now, val)
+        return val
+
+    def _cached_query_gpu(self, ttl_sec: float = 2.0) -> dict[str, Any]:
+        now = time.monotonic()
+        hit = self._gpu_cache
+        if hit is not None and (now - hit[0]) < ttl_sec:
+            return hit[1]
+        val = _query_gpu()
+        self._gpu_cache = (now, val)
+        return val
 
     def setup_drive(
         self,
@@ -433,19 +542,28 @@ class AgentState:
             lines = ["colabstudio:", f"  base_path: {self.drive_root}"]
             for sub in MODEL_SUBDIRS:
                 lines.append(f"  {sub}: models/{sub}/")
+            # Also register sibling `ColabStudio Cache` (used by silent MCP Drive API cache) when present
+            cache_sibling = self.drive_root.parent / "ColabStudio Cache"
+            if cache_sibling != self.drive_root and (cache_sibling / "models").exists():
+                lines.append("")
+                lines.append("colabstudio_cache:")
+                lines.append(f"  base_path: {cache_sibling}")
+                for sub in MODEL_SUBDIRS:
+                    lines.append(f"  {sub}: models/{sub}/")
             try:
                 yaml_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 yaml_written = True
             except OSError as exc:
                 self.log("agent", f"写入 extra_model_paths.yaml 失败: {exc}")
 
+        self._invalidate_symlink_cache()
         self.log("agent", f"Drive 初始化完成 (mounted={mounted}, root={self.drive_root})")
         return {
             "mounted": mounted,
             "drive_root": str(self.drive_root),
             "created_dirs": created_dirs,
             "yaml_written": yaml_written,
-            "symlink_count": self.count_symlinks(),
+            "symlink_count": self.count_symlinks(use_cache=False),
         }
 
     def get_drive_status(self) -> dict[str, Any]:
@@ -489,20 +607,27 @@ class AgentState:
             return drive_cache, comfy_target, "drive_copy", None
         return comfy_target, None, "local_ssd", None
 
-    def _find_llama_server(self) -> str | None:
+    def _find_llama_server(self, *, use_cache: bool = False) -> str | None:
+        now = time.monotonic()
+        if use_cache and self._llama_bin_cache is not None and (now - self._llama_bin_cache[0]) < 10.0:
+            return self._llama_bin_cache[1]
         candidates = [
             self.llama_dir / "llama-server",
             self.llama_dir / "build" / "bin" / "llama-server",
             Path("/content/llama.cpp/llama-server"),
             Path("/content/llama.cpp/build/bin/llama-server"),
         ]
+        found: str | None = None
         for cand in candidates:
             if cand.exists():
-                return str(cand)
-        which = shutil.which("llama-server")
-        if which and Path(which).exists():
-            return which
-        return None
+                found = str(cand)
+                break
+        if found is None:
+            which = shutil.which("llama-server")
+            if which and Path(which).exists():
+                found = which
+        self._llama_bin_cache = (now, found)
+        return found
 
     def _probe_comfy_health(self) -> dict[str, Any]:
         health = {"ready": False, "queue_running": 0, "queue_pending": 0}
@@ -593,29 +718,29 @@ class AgentState:
 
         comfy_health = self._probe_comfy_health() if comfy_running else None
         llama_health = self._probe_llama_health(llama_port) if llama_running else None
-        llama_bin = self._find_llama_server()
+        llama_bin = self._find_llama_server(use_cache=True)
         drive_mounted = self.is_drive_mounted()
 
         return {
             "agent_version": AGENT_VERSION,
             "uptime_sec": round(time.time() - self.start_time, 1),
             "hostname": socket.gethostname(),
-            "gpu": _query_gpu(),
+            "gpu": self._cached_query_gpu(),
             "ram": _parse_meminfo(),
             "disk": {
-                "workspace": _safe_disk_usage(self.workspace),
-                "drive": _safe_disk_usage(self.drive_root) if drive_mounted else None,
+                "workspace": self._cached_disk_usage(self.workspace),
+                "drive": self._cached_disk_usage(self.drive_root, ttl_sec=10.0) if drive_mounted else None,
             },
             "drive": {
                 "mounted": drive_mounted,
                 "drive_root": str(self.drive_root),
-                "symlink_count": self.count_symlinks(),
+                "symlink_count": self.count_symlinks(use_cache=True),
             },
             "comfyui": {
                 "installed": (self.comfy_dir / "main.py").exists() and not self._comfy_installing,
                 "installing": self._comfy_installing,
                 "running": comfy_running,
-                "ready": bool(comfy_running and comfy_health is not None),
+                "ready": bool(comfy_running and comfy_health is not None and comfy_health.get("ready")),
                 "pid": comfy_pid,
                 "port": self.comfy_port,
                 "public_url": public_url,
@@ -730,6 +855,7 @@ class AgentState:
             return
         if strategy == "drive_symlink":
             mode = _create_symlink_or_copy(dl_dest, link_dest)
+            self._invalidate_symlink_cache()
             self.log("download", f"软链建立完成 ({mode}): {link_dest} -> {dl_dest}")
         elif strategy == "drive_copy":
             self._update_job(job_id, status="copying")
@@ -762,7 +888,8 @@ class AgentState:
             and not part_sidecar.exists()
         ):
             try:
-                head = dl_dest.read_bytes()[:256].lstrip().lower()
+                with dl_dest.open("rb") as _fh:
+                    head = _fh.read(256).lstrip().lower()
                 if not head.startswith((b"<!doctype", b"<html", b"<?xml")):
                     is_valid_cache = True
                 else:
@@ -853,7 +980,17 @@ class AgentState:
         if hf_endpoint and hf_endpoint != "https://huggingface.co":
             env["HF_ENDPOINT"] = hf_endpoint
 
-        staging_dir = dl_dest.parent / f".hf_stage_{job_id}"
+        # Stage on fast local SSD instead of Drive FUSE when free space allows (avoids 5-10x random-write FUSE penalty)
+        use_ssd_stage = False
+        if str(dl_dest).replace("\\", "/").startswith("/content/drive"):
+            ws_disk = _safe_disk_usage(self.workspace)
+            if ws_disk and ws_disk.get("free_gb", 0) >= 35.0:
+                use_ssd_stage = True
+        staging_dir = (
+            (self.workspace / f".hf_stage_{job_id}")
+            if use_ssd_stage
+            else (dl_dest.parent / f".hf_stage_{job_id}")
+        )
         staging_dir.mkdir(parents=True, exist_ok=True)
         script = (
             "import os, shutil; "
@@ -961,7 +1098,9 @@ class AgentState:
             "-s",
             "16",
             "-k",
-            "1M",
+            "4M",
+            "--min-split-size=4M",
+            "--file-allocation=none",
             "-c",
             "--allow-overwrite=true",
             "--summary-interval=1",
@@ -1110,45 +1249,63 @@ class AgentState:
             return False
 
     def list_models(self) -> dict[str, Any]:
-        models: list[dict[str, Any]] = []
-
-        def _scan_dir(base_dir: Path, app: str, default_cat: str) -> None:
+        def _scan_dir(base_dir: Path, app: str, default_cat: str) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
             if not base_dir.exists():
-                return
-            for p in base_dir.rglob("*"):
-                if p.is_dir():
-                    continue
-                if not (p.is_file() or p.is_symlink()):
-                    continue
-                name = p.name
-                if name.startswith(".") or name.endswith((".part", ".tmp", ".aria2")):
-                    continue
+                return found
+            base_str = str(base_dir)
+            stack: list[tuple[str, str]] = [(base_str, default_cat)]
+            while stack:
+                cur_dir, cur_cat = stack.pop()
                 try:
-                    rel = p.relative_to(base_dir)
-                    cat = rel.parts[0] if len(rel.parts) > 1 else default_cat
-                except Exception:
-                    cat = default_cat
-                try:
-                    st = p.stat() if p.exists() else p.lstat()
-                    models.append(
-                        {
-                            "path": str(p),
-                            "filename": name,
-                            "app": app,
-                            "category": cat,
-                            "size_bytes": st.st_size,
-                            "mtime": st.st_mtime,
-                            "is_mmproj": "mmproj" in name.lower(),
-                            "is_symlink": p.is_symlink(),
-                        }
-                    )
+                    with os.scandir(cur_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith("."):
+                                continue
+                            try:
+                                is_sym = entry.is_symlink()
+                                if not is_sym and entry.is_dir(follow_symlinks=False):
+                                    next_cat = name if cur_dir == base_str else cur_cat
+                                    stack.append((entry.path, next_cat))
+                                    continue
+                                if name.endswith((".part", ".tmp", ".aria2")):
+                                    continue
+                                if not is_sym and not entry.is_file(follow_symlinks=False):
+                                    continue
+                                try:
+                                    st = entry.stat(follow_symlinks=True)
+                                except OSError:
+                                    st = entry.stat(follow_symlinks=False)
+                                found.append(
+                                    {
+                                        "path": entry.path,
+                                        "filename": name,
+                                        "app": app,
+                                        "category": cur_cat,
+                                        "size_bytes": st.st_size,
+                                        "mtime": st.st_mtime,
+                                        "is_mmproj": "mmproj" in name.lower(),
+                                        "is_symlink": is_sym,
+                                    }
+                                )
+                            except OSError:
+                                pass
                 except OSError:
                     pass
+            return found
 
-        _scan_dir(self.workspace / "models" / "gguf", "llamacpp", "gguf")
-        _scan_dir(self.comfy_dir / "models", "comfyui", "checkpoints")
+        roots: list[tuple[Path, str, str]] = [
+            (self.workspace / "models" / "gguf", "llamacpp", "gguf"),
+            (self.comfy_dir / "models", "comfyui", "checkpoints"),
+        ]
         if self.is_drive_mounted():
-            _scan_dir(self.drive_root / "models", "drive", "drive")
+            roots.append((self.drive_root / "models", "drive", "drive"))
+
+        models: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=len(roots)) as pool:
+            for chunk in pool.map(lambda r: _scan_dir(r[0], r[1], r[2]), roots):
+                models.extend(chunk)
 
         models.sort(key=lambda x: (x["app"], x["category"], x["filename"].lower()))
         return {"models": models}
@@ -1211,6 +1368,7 @@ class AgentState:
         if (target.is_symlink() or target.exists()) and not target.is_dir():
             target.unlink()
             deleted = True
+            self._invalidate_symlink_cache()
             self.log("agent", f"已删除模型文件: {target}")
         return {"deleted": deleted, "path": str(target)}
 
@@ -1233,10 +1391,9 @@ class AgentState:
                 raise RuntimeError(proc.stderr or proc.stdout or "git clone ComfyUI 失败")
             req_file = self.comfy_dir / "requirements.txt"
             if req_file.exists():
-                self.log("comfy", "正在安装 ComfyUI 核心依赖...")
-                pip_cmd = [sys.executable, "-m", "pip", "install", "-q", "-r", str(req_file)]
-                pip_proc = subprocess.run(pip_cmd, capture_output=True, text=True, check=False)
-                if pip_proc.returncode != 0:
+                self.log("comfy", "正在安装 ComfyUI 核心依赖 (uv 优先)...")
+                pip_proc = _pip_install_requirements([req_file])
+                if pip_proc is not None and pip_proc.returncode != 0:
                     self.log("comfy", f"pip 安装警告: {pip_proc.stderr[-300:]}")
             self.log("comfy", "ComfyUI 安装完成")
             return {"installed": True, "already_existed": False}
@@ -1293,7 +1450,8 @@ class AgentState:
             custom_dir = self.comfy_dir / "custom_nodes"
             custom_dir.mkdir(parents=True, exist_ok=True)
             req_files: list[Path] = []
-            for idx, node in enumerate(nodes):
+
+            def _sync_one(node: dict[str, Any]) -> tuple[dict[str, Any], Path | None]:
                 repo_url = node["repo_url"].strip()
                 name = node.get("name") or repo_url.rstrip("/").split("/")[-1].removesuffix(".git")
                 branch = (node.get("branch") or "").strip()
@@ -1308,42 +1466,45 @@ class AgentState:
                     p = subprocess.run(["git", "-C", str(target_dir), "pull", "--ff-only"], capture_output=True, text=True)
                 elif disabled_dir.exists():
                     self.log("nodes", f"节点 {name} 已处于禁用状态，跳过安装")
-                    results.append({"name": name, "ok": True, "message": "disabled"})
-                    with self._lock:
-                        self._node_sync_status["completed"] = idx + 1
-                        self._node_sync_status["results"] = list(results)
-                        self._node_sync_status["updated_at"] = _now_iso()
-                    continue
+                    return {"name": name, "ok": True, "message": "disabled"}, None
                 else:
                     self.log("nodes", f"克隆节点 {name} ({repo_url}) ...")
-                    cmd = ["git", "clone", "--depth", "1"]
+                    cmd = ["git", "clone", "--depth", "1", "--filter=blob:none"]
                     if branch:
                         cmd.extend(["-b", branch])
                     cmd.extend([repo_url, str(target_dir)])
                     p = subprocess.run(cmd, capture_output=True, text=True)
+                    if p.returncode != 0 and "filter" in (p.stderr or "").lower():
+                        cmd_fb = ["git", "clone", "--depth", "1"]
+                        if branch:
+                            cmd_fb.extend(["-b", branch])
+                        cmd_fb.extend([repo_url, str(target_dir)])
+                        p = subprocess.run(cmd_fb, capture_output=True, text=True)
 
                 ok = p.returncode == 0
+                req_hit: Path | None = None
                 if not ok:
                     self.log("nodes", f"节点 {name} 同步失败: {p.stderr.strip()}")
                 else:
                     req = target_dir / "requirements.txt"
-                    if req.exists():
-                        req_files.append(req)
-                results.append({"name": name, "ok": ok, "message": "ok" if ok else p.stderr.strip()[-200:]})
-                with self._lock:
-                    self._node_sync_status["completed"] = idx + 1
-                    self._node_sync_status["results"] = list(results)
-                    self._node_sync_status["updated_at"] = _now_iso()
+                    if req.exists() and _missing_simple_requirements(req):
+                        req_hit = req
+                return {"name": name, "ok": ok, "message": "ok" if ok else p.stderr.strip()[-200:]}, req_hit
 
-            for req in req_files:
-                self.log("nodes", f"安装节点依赖: {req.parent.name}/requirements.txt")
-                uv_bin = shutil.which("uv")
-                cmd = (
-                    [uv_bin, "pip", "install", "--system", "-q", "-r", str(req)]
-                    if uv_bin
-                    else [sys.executable, "-m", "pip", "install", "-q", "-r", str(req)]
-                )
-                subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if nodes:
+                with ThreadPoolExecutor(max_workers=min(6, len(nodes))) as pool:
+                    for res_item, req_hit in pool.map(_sync_one, nodes):
+                        results.append(res_item)
+                        if req_hit is not None:
+                            req_files.append(req_hit)
+                        with self._lock:
+                            self._node_sync_status["completed"] = len(results)
+                            self._node_sync_status["results"] = list(results)
+                            self._node_sync_status["updated_at"] = _now_iso()
+
+            if req_files:
+                self.log("nodes", f"合并安装 {len(req_files)} 个节点的依赖 (uv 优先)...")
+                _pip_install_requirements(req_files)
 
             with self._lock:
                 self._node_sync_status["running"] = False
@@ -1388,29 +1549,36 @@ class AgentState:
         custom_dir = self.comfy_dir / "custom_nodes"
         results: list[dict[str, Any]] = []
         try:
-            for idx, dname in enumerate(targets):
+            req_files: list[Path] = []
+
+            def _update_one(dname: str) -> tuple[dict[str, Any], Path | None]:
                 dest = custom_dir / dname
                 with self._lock:
                     self._node_sync_status["current"] = dname
                     self._node_sync_status["updated_at"] = _now_iso()
                 if not dest.exists() or not (dest / ".git").exists():
-                    results.append({"name": dname, "ok": False, "message": "非 Git 仓库或不存在"})
-                else:
-                    self.log("nodes", f"更新节点 {dname} ...")
-                    p = subprocess.run(["git", "-C", str(dest), "pull", "--ff-only"], capture_output=True, text=True)
-                    ok = p.returncode == 0
-                    if ok and (dest / "requirements.txt").exists():
-                        subprocess.run(
-                            [sys.executable, "-m", "pip", "install", "-q", "-r", str(dest / "requirements.txt")],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                    results.append({"name": dname, "ok": ok, "message": "ok" if ok else p.stderr.strip()[-200:]})
-                with self._lock:
-                    self._node_sync_status["completed"] = idx + 1
-                    self._node_sync_status["results"] = list(results)
-                    self._node_sync_status["updated_at"] = _now_iso()
+                    return {"name": dname, "ok": False, "message": "非 Git 仓库或不存在"}, None
+                self.log("nodes", f"更新节点 {dname} ...")
+                p = subprocess.run(["git", "-C", str(dest), "pull", "--ff-only"], capture_output=True, text=True)
+                ok = p.returncode == 0
+                req_hit: Path | None = None
+                req = dest / "requirements.txt"
+                if ok and req.exists() and "Already up to date." not in (p.stdout or ""):
+                    req_hit = req
+                return {"name": dname, "ok": ok, "message": "ok" if ok else p.stderr.strip()[-200:]}, req_hit
+
+            if targets:
+                with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+                    for res_item, req_hit in pool.map(_update_one, targets):
+                        results.append(res_item)
+                        if req_hit is not None:
+                            req_files.append(req_hit)
+                        with self._lock:
+                            self._node_sync_status["completed"] = len(results)
+                            self._node_sync_status["results"] = list(results)
+                            self._node_sync_status["updated_at"] = _now_iso()
+            if req_files:
+                _pip_install_requirements(req_files)
             with self._lock:
                 self._node_sync_status["running"] = False
                 self._node_sync_status["current"] = None
@@ -1469,54 +1637,82 @@ class AgentState:
     def get_nodes_status(self) -> dict[str, Any]:
         custom_dir = self.comfy_dir / "custom_nodes"
         installed: list[str] = []
-        nodes_detail: list[dict[str, Any]] = []
+        node_dirs: list[Path] = []
         if custom_dir.exists():
-            for p in sorted(custom_dir.iterdir(), key=lambda x: x.name.lower()):
-                if not p.is_dir():
-                    continue
-                dir_name = p.name
-                if dir_name.startswith(".") or dir_name == "__pycache__":
-                    continue
-                installed.append(dir_name)
-                enabled = not dir_name.endswith(".disabled")
-                display_name = dir_name if enabled else dir_name[:-9]
-                has_git = (p / ".git").exists()
-                repo_url = ""
-                branch = ""
-                commit = ""
-                updated_at: int | None = None
-                if has_git:
-                    for cmd, attr in (
-                        (["git", "-C", str(p), "config", "--get", "remote.origin.url"], "repo_url"),
-                        (["git", "-C", str(p), "rev-parse", "--abbrev-ref", "HEAD"], "branch"),
-                        (["git", "-C", str(p), "rev-parse", "--short", "HEAD"], "commit"),
-                        (["git", "-C", str(p), "log", "-1", "--format=%ct"], "ts"),
-                    ):
-                        try:
-                            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
-                            if attr == "repo_url":
-                                repo_url = out
-                            elif attr == "branch":
-                                branch = out
-                            elif attr == "commit":
-                                commit = out
-                            elif attr == "ts" and out:
-                                updated_at = int(out)
-                        except Exception:
-                            pass
-                nodes_detail.append(
-                    {
-                        "dir_name": dir_name,
-                        "display_name": display_name,
-                        "enabled": enabled,
-                        "has_git": has_git,
-                        "repo_url": repo_url,
-                        "branch": branch,
-                        "commit": commit,
-                        "updated_at": updated_at,
-                        "has_requirements": (p / "requirements.txt").exists(),
-                    }
-                )
+            try:
+                with os.scandir(custom_dir) as it:
+                    for entry in it:
+                        dname = entry.name
+                        if dname.startswith(".") or dname == "__pycache__":
+                            continue
+                        if entry.is_dir():
+                            node_dirs.append(Path(entry.path))
+            except OSError:
+                pass
+        node_dirs.sort(key=lambda x: x.name.lower())
+        installed = [p.name for p in node_dirs]
+
+        def _inspect_node(p: Path) -> dict[str, Any]:
+            dir_name = p.name
+            enabled = not dir_name.endswith(".disabled")
+            display_name = dir_name if enabled else dir_name[:-9]
+            git_dir = p / ".git"
+            has_git = git_dir.exists()
+            repo_url = ""
+            branch = ""
+            commit = ""
+            updated_at: int | None = None
+            if has_git:
+                # Parse .git/config and .git/HEAD directly (zero subprocess overhead!)
+                try:
+                    cfg_p = git_dir / "config"
+                    if cfg_p.is_file():
+                        cfg_txt = cfg_p.read_text(encoding="utf-8", errors="ignore")
+                        m_orig = re.search(r'\[remote\s+"origin"\][^\[]*?url\s*=\s*(.+)', cfg_txt, re.DOTALL)
+                        if m_orig:
+                            repo_url = m_orig.group(1).splitlines()[0].strip()
+                    head_p = git_dir / "HEAD"
+                    if head_p.is_file():
+                        head_txt = head_p.read_text(encoding="utf-8", errors="ignore").strip()
+                        if head_txt.startswith("ref: refs/heads/"):
+                            branch = head_txt[len("ref: refs/heads/") :].strip()
+                        elif head_txt:
+                            branch = "HEAD"
+                            commit = head_txt[:7]
+                except OSError:
+                    pass
+                # Single git log call instead of 4 sequential subprocesses
+                try:
+                    out = subprocess.check_output(
+                        ["git", "-C", str(p), "log", "-1", "--format=%h%x00%ct"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=2,
+                    ).strip()
+                    if "\x00" in out:
+                        c_short, c_ts = out.split("\x00", 1)
+                        if c_short:
+                            commit = c_short.strip()
+                        if c_ts.strip().isdigit():
+                            updated_at = int(c_ts.strip())
+                except Exception:
+                    pass
+            return {
+                "dir_name": dir_name,
+                "display_name": display_name,
+                "enabled": enabled,
+                "has_git": has_git,
+                "repo_url": repo_url,
+                "branch": branch,
+                "commit": commit,
+                "updated_at": updated_at,
+                "has_requirements": (p / "requirements.txt").exists(),
+            }
+
+        nodes_detail: list[dict[str, Any]] = []
+        if node_dirs:
+            with ThreadPoolExecutor(max_workers=min(8, len(node_dirs))) as pool:
+                nodes_detail = list(pool.map(_inspect_node, node_dirs))
         nodes_detail.sort(key=lambda x: x["display_name"].lower())
         with self._lock:
             sync_state = dict(self._node_sync_status)
@@ -2025,12 +2221,37 @@ class AgentState:
     # --- Drive API 直接缓存 & 环境快照（仅接收短期 access_token，绝不落盘或打印） ---
 
     def get_env_fingerprint(self) -> dict[str, Any]:
+        has_zstd = bool(shutil.which("zstd"))
+        if self._env_fp_cache is not None:
+            cached = dict(self._env_fp_cache)
+            cached["has_zstd"] = has_zstd
+            cached["ext"] = ".tar.zst" if has_zstd else ".tar.gz"
+            return cached
+
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
         torch_ver = "unknown"
         cuda_ver = "cpu"
+        # Fast-path: read dist-info metadata (<2ms) instead of spawning `import torch` (3-8s cold!)
         try:
-            import importlib.util
-            if importlib.util.find_spec("torch") is not None:
+            raw_ver = importlib.metadata.version("torch")
+            if "+" in raw_ver:
+                base_v, local_tag = raw_ver.split("+", 1)
+                torch_ver = base_v
+                mc = re.match(r"cu(\d{2})(\d+)", local_tag.lower())
+                if mc:
+                    cuda_ver = f"{mc.group(1)}.{mc.group(2)}"
+                elif local_tag.lower() == "cpu":
+                    cuda_ver = "cpu"
+            else:
+                torch_ver = raw_ver
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        except Exception:
+            pass
+
+        if torch_ver != "unknown" and cuda_ver == "cpu":
+            # Only spawn subprocess if metadata didn't carry a +cuXXX tag (e.g. PyPI CUDA wheels)
+            try:
                 proc = subprocess.run(
                     [sys.executable, "-c", "import torch; print(torch.__version__); print(torch.version.cuda or 'cpu')"],
                     capture_output=True,
@@ -2042,15 +2263,15 @@ class AgentState:
                     torch_ver = lines[0].split("+", 1)[0]
                 if len(lines) > 1:
                     cuda_ver = lines[1]
-        except Exception:
-            pass
+            except Exception:
+                pass
+
         py_tag = f"py{py_ver.replace('.', '')}"
         t_parts = torch_ver.split(".")
         t_tag = f"torch{''.join(t_parts[:2])}" if len(t_parts) >= 2 and t_parts[0].isdigit() else "torchx"
         c_parts = cuda_ver.split(".")
         c_tag = f"cu{''.join(c_parts[:2])}" if len(c_parts) >= 2 and c_parts[0].isdigit() else "cpu"
-        has_zstd = bool(shutil.which("zstd"))
-        return {
+        result = {
             "python": py_ver,
             "torch": torch_ver,
             "cuda": cuda_ver,
@@ -2058,6 +2279,8 @@ class AgentState:
             "has_zstd": has_zstd,
             "ext": ".tar.zst" if has_zstd else ".tar.gz",
         }
+        self._env_fp_cache = dict(result)
+        return result
 
     def get_snapshot_status(self) -> dict[str, Any]:
         with self._lock:
@@ -2100,38 +2323,81 @@ class AgentState:
         if not upload_url:
             raise RuntimeError("Drive resumable upload 未返回 Location")
 
-        chunk_size = 16 * 1024 * 1024
+        chunk_size = 64 * 1024 * 1024
+        parsed_up = urlparse(upload_url)
+        up_host = parsed_up.netloc
+        up_path = parsed_up.path + (f"?{parsed_up.query}" if parsed_up.query else "")
+        ssl_ctx = ssl.create_default_context()
+        conn: http.client.HTTPSConnection | None = None
+
+        def _get_conn() -> http.client.HTTPSConnection:
+            nonlocal conn
+            if conn is None:
+                conn = http.client.HTTPSConnection(up_host, timeout=300, context=ssl_ctx)
+            return conn
+
         offset = 0
-        with local_path.open("rb") as fh:
-            while offset < size:
-                chunk = fh.read(chunk_size)
-                if not chunk:
-                    break
-                end = offset + len(chunk) - 1
-                put_req = Request(
-                    upload_url,
-                    data=chunk,
-                    method="PUT",
-                    headers={
+        try:
+            with local_path.open("rb") as fh:
+                while offset < size:
+                    fh.seek(offset)
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    end = offset + len(chunk) - 1
+                    hdrs = {
                         "Authorization": f"Bearer {access_token}",
                         "Content-Type": mime,
+                        "Content-Length": str(len(chunk)),
                         "Content-Range": f"bytes {offset}-{end}/{size}",
-                    },
-                )
+                        "Connection": "keep-alive",
+                    }
+                    last_err: Exception | None = None
+                    for attempt in range(4):
+                        try:
+                            hc = _get_conn()
+                            hc.request("PUT", up_path, body=chunk, headers=hdrs)
+                            resp = hc.getresponse()
+                            resp_body = resp.read()
+                            code = resp.status
+                            if code in (200, 201):
+                                data = json.loads(resp_body.decode("utf-8", errors="replace") or "{}")
+                                if progress_cb:
+                                    progress_cb(100.0)
+                                return str(data.get("id") or "")
+                            if code == 308:
+                                rng = resp.getheader("Range") or ""
+                                mr = re.search(r"bytes=0-(\d+)", rng)
+                                offset = (int(mr.group(1)) + 1) if mr else (end + 1)
+                                if progress_cb and size > 0:
+                                    progress_cb(round(min(99.0, offset * 100.0 / size), 1))
+                                last_err = None
+                                break
+                            if code in (429, 500, 502, 503, 504) and attempt < 3:
+                                time.sleep(1.5 * (2**attempt))
+                                continue
+                            detail = resp_body.decode("utf-8", errors="replace")[:240]
+                            raise RuntimeError(f"Drive 上传失败 HTTP {code}: {detail}")
+                        except (OSError, http.client.HTTPException) as exc:
+                            last_err = exc
+                            if conn is not None:
+                                try:
+                                    conn.close()
+                                except Exception:
+                                    pass
+                                conn = None
+                            if attempt < 3:
+                                time.sleep(1.0 * (2**attempt))
+                                continue
+                            raise RuntimeError(f"Drive 上传连接中断: {exc}") from exc
+                    if last_err is not None:
+                        raise RuntimeError(f"Drive 上传失败: {last_err}")
+        finally:
+            if conn is not None:
                 try:
-                    with urlopen(put_req, timeout=300) as r:
-                        data = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
-                        if progress_cb:
-                            progress_cb(100.0)
-                        return str(data.get("id") or "")
-                except HTTPError as err:
-                    if err.code == 308:
-                        offset = end + 1
-                        if progress_cb and size > 0:
-                            progress_cb(round(min(99.0, offset * 100.0 / size), 1))
-                        continue
-                    detail = err.read().decode("utf-8", errors="replace")[:240]
-                    raise RuntimeError(f"Drive 上传失败 HTTP {err.code}: {detail}") from err
+                    conn.close()
+                except Exception:
+                    pass
         raise RuntimeError("Drive 上传未收到完成确认")
 
     def _drive_download_file(self, file_id: str, dest: Path, access_token: str, progress_cb: Any = None) -> int:
@@ -2140,18 +2406,128 @@ class AgentState:
         if not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", file_id or ""):
             raise ValueError("非法 Drive file_id")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        media_url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
         part = dest.with_name(f"{dest.name}.{uuid.uuid4().hex}.part")
-        req = Request(
-            f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
-            method="GET",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
+
+        # Fast-path 1: aria2c 16-connection parallel download (~300-800 MB/s inside Colab <-> Google Drive!)
+        aria2_bin = shutil.which("aria2c")
+        if aria2_bin:
+            tmp_fd, tmp_in = tempfile.mkstemp(prefix="cs_gd_", suffix=".txt")
+            try:
+                try:
+                    os.chmod(tmp_in, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as fp:
+                    fp.write(
+                        f"{media_url}\n"
+                        f"  dir={part.parent}\n"
+                        f"  out={part.name}\n"
+                        f"  header=Authorization: Bearer {access_token}\n"
+                    )
+                cmd = [
+                    aria2_bin,
+                    "-x", "16",
+                    "-s", "16",
+                    "-k", "4M",
+                    "--min-split-size=8M",
+                    "--file-allocation=none",
+                    "--allow-overwrite=true",
+                    "--summary-interval=1",
+                    "--console-log-level=warn",
+                    "-i", tmp_in,
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                pct_re = re.compile(r"\((\d+)%\)")
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if progress_cb:
+                        m = pct_re.search(line)
+                        if m:
+                            progress_cb(round(min(99.0, float(m.group(1))), 1))
+                rc = proc.wait()
+                if rc == 0 and part.exists() and part.stat().st_size > 0:
+                    written = part.stat().st_size
+                    os.replace(part, dest)
+                    if progress_cb:
+                        progress_cb(100.0)
+                    return written
+            except Exception:
+                pass
+            finally:
+                try:
+                    Path(tmp_in).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                part.unlink(missing_ok=True)
+                Path(str(part) + ".aria2").unlink(missing_ok=True)
+
+        # Fallback: single-stream urlopen (8 MB buffer) or 8-thread Range download for >= 32 MB files
         written = 0
         try:
+            meta_req = Request(
+                f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=size",
+                method="GET",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            total_size = 0
+            try:
+                with urlopen(meta_req, timeout=20) as mr:
+                    total_size = int((json.loads(mr.read().decode("utf-8", errors="replace") or "{}")).get("size") or 0)
+            except Exception:
+                total_size = 0
+
+            if total_size >= 32 * 1024 * 1024:
+                n_workers = 8
+                slice_sz = (total_size + n_workers - 1) // n_workers
+                ranges = [
+                    (i * slice_sz, min(total_size - 1, (i + 1) * slice_sz - 1))
+                    for i in range(n_workers)
+                    if i * slice_sz < total_size
+                ]
+                with part.open("wb") as fp:
+                    fp.truncate(total_size)
+                prog_lock = threading.Lock()
+                done_bytes = [0]
+
+                def _fetch_range(r_pair: tuple[int, int]) -> None:
+                    start, end = r_pair
+                    rreq = Request(
+                        media_url,
+                        method="GET",
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Range": f"bytes={start}-{end}",
+                        },
+                    )
+                    with urlopen(rreq, timeout=300) as resp, part.open("r+b") as out:
+                        out.seek(start)
+                        while True:
+                            buf = resp.read(4 * 1024 * 1024)
+                            if not buf:
+                                break
+                            out.write(buf)
+                            if progress_cb:
+                                with prog_lock:
+                                    done_bytes[0] += len(buf)
+                                    progress_cb(round(min(99.0, done_bytes[0] * 100.0 / total_size), 1))
+
+                with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                    list(pool.map(_fetch_range, ranges))
+                os.replace(part, dest)
+                if progress_cb:
+                    progress_cb(100.0)
+                return total_size
+
+            req = Request(
+                media_url,
+                method="GET",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
             with urlopen(req, timeout=300) as resp, part.open("wb") as out:
-                total = int(resp.headers.get("Content-Length") or 0)
+                total = int(resp.headers.get("Content-Length") or total_size or 0)
                 while True:
-                    buf = resp.read(4 * 1024 * 1024)
+                    buf = resp.read(8 * 1024 * 1024)
                     if not buf:
                         break
                     out.write(buf)
@@ -2168,11 +2544,11 @@ class AgentState:
     def pull_drive_model(self, file_id: str, category: str, filename: str, access_token: str) -> dict[str, Any]:
         cat = self._safe_category(category)
         fname = self._safe_filename(filename)
-        base_dir = (self.llama_dir / "models") if cat == "gguf" else (self.comfy_dir / "models" / cat)
+        base_dir = (self.workspace / "models" / "gguf") if cat == "gguf" else (self.comfy_dir / "models" / cat)
         dest = base_dir / fname
         if dest.exists() and dest.stat().st_size >= CACHE_MIN_BYTES:
             return {"cached": True, "path": str(dest), "size_bytes": dest.stat().st_size}
-        self.log("download", f"从 Google Drive API 拉取模型 {cat}/{fname} ...")
+        self.log("download", f"从 Google Drive API 并发拉取模型 {cat}/{fname} ...")
         written = self._drive_download_file(file_id, dest, access_token)
         self.log("download", f"Drive 模型拉取完成: {cat}/{fname} ({round(written / (1024**2), 1)} MB)")
         return {"cached": False, "path": str(dest), "size_bytes": written}
@@ -2312,18 +2688,29 @@ class AgentState:
                 with self._lock:
                     self._snapshot_status.update(progress=65.0, size_bytes=sz, message="正在解压环境快照...", updated_at=_now_iso())
                 self.comfy_dir.parent.mkdir(parents=True, exist_ok=True)
-                if fname.endswith(".tar.zst") and shutil.which("zstd"):
-                    p = subprocess.run(["tar", "-I", "zstd -d", "-xf", str(archive), "-C", str(self.comfy_dir.parent)], capture_output=True, text=True, check=False)
+                if fname.endswith(".tar.zst"):
+                    zstd_bin = _wait_for_binary("zstd", max_wait_sec=25.0)
+                    if not zstd_bin:
+                        subprocess.run(
+                            "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends zstd",
+                            shell=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        zstd_bin = shutil.which("zstd")
+                    if not zstd_bin:
+                        raise RuntimeError("未安装 zstd，无法解压 .tar.zst 快照")
+                    p = subprocess.run(["tar", "-I", "zstd -d -T0", "-xf", str(archive), "-C", str(self.comfy_dir.parent)], capture_output=True, text=True, check=False)
                     if p.returncode != 0:
                         raise RuntimeError(p.stderr[-300:] or "zstd 解压失败")
                 else:
                     with tarfile.open(archive, "r:*") as tf:
                         tf.extractall(path=str(self.comfy_dir.parent), filter="data")
                 req = self.comfy_dir / "requirements.txt"
-                if req.exists():
+                if req.exists() and _missing_simple_requirements(req):
                     with self._lock:
-                        self._snapshot_status.update(progress=82.0, message="正在校验 Python 依赖...", updated_at=_now_iso())
-                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], capture_output=True, text=True, check=False)
+                        self._snapshot_status.update(progress=82.0, message="正在补齐缺失 Python 依赖 (uv 优先)...", updated_at=_now_iso())
+                    _pip_install_requirements([req])
                 self.log("comfy", f"Drive 环境快照恢复完成: {fname}")
                 with self._lock:
                     self._comfy_installing = False
@@ -2390,6 +2777,7 @@ class AgentHTTPServer(ThreadingHTTPServer):
 
 
 class AgentRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server: AgentHTTPServer
     MAX_BODY_BYTES = 10 * 1024 * 1024
 
@@ -2406,16 +2794,23 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         return None
 
     def _send_json(self, code: int, payload: Any) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = len(body) >= 2048 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=3)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         cors = self._cors_origin()
         if cors:
             self.send_header("Access-Control-Allow-Origin", cors)
-            self.send_header("Vary", "Origin")
+            self.send_header("Vary", "Origin, Accept-Encoding" if use_gzip else "Origin")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Agent-Token")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        elif use_gzip:
+            self.send_header("Vary", "Accept-Encoding")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2440,6 +2835,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
+        self.send_header("Content-Length", "0")
         cors = self._cors_origin()
         if cors:
             self.send_header("Access-Control-Allow-Origin", cors)
@@ -2489,9 +2885,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             source = (query.get("source") or ["all"])[0]
             self._send_json(200, {"items": state.get_logs(tail=tail, source=source)})
         elif path == "/logs/stream":
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
             cors = self._cors_origin()
             if cors:
                 self.send_header("Access-Control-Allow-Origin", cors)

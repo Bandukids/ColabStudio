@@ -4,7 +4,7 @@ from fastapi import APIRouter
 
 from ..db import get_conn, now_iso
 from ..schemas import SettingsUpdateRequest
-from ..services.store import get_all_settings
+from ..services.store import get_all_settings, invalidate_settings_cache
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -44,4 +44,5 @@ def update_settings(body: SettingsUpdateRequest) -> dict[str, object]:
                 (ts, key),
             )
 
+    invalidate_settings_cache()
     return {"items": get_all_settings(mask_secrets=True)}

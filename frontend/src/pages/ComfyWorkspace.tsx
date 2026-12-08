@@ -176,9 +176,9 @@ export const ComfyWorkspace: React.FC<ComfyWorkspaceProps> = ({
                 onConsumePendingWorkflow();
                 onToast(`自动载入工作流未完成：${err instanceof Error ? err.message : "请手动拖入"}`, "err");
               });
-          }, 2000);
+          }, 600);
         });
-    }, 500);
+    }, 80);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);

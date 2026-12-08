@@ -206,19 +206,13 @@ while time.time() < deadline:
     )
 
     boot_code = f"""
-import base64, json, os, re, subprocess, sys, time
+import base64, importlib.util, json, os, re, shutil, socket, subprocess, sys, time
 {mount_snippet}
-subprocess.run("apt-get update -qq && apt-get install -y -qq aria2 > /dev/null 2>&1 || true", shell=True)
-subprocess.run("pip install -q huggingface_hub hf_transfer pyngrok || true", shell=True)
-if not os.path.exists("/usr/local/bin/cloudflared"):
-    subprocess.run("wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared", shell=True)
-
 agent_path = os.path.abspath("colab_agent.py")
 if not os.path.exists(agent_path) and os.path.exists("/content/colab_agent.py"):
     agent_path = "/content/colab_agent.py"
 
-subprocess.run("pkill -f 'colab_agent.py' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared tunnel --url http://127.0.0.1:18765' || true", shell=True)
+subprocess.run("pkill -f 'colab_agent.py' 2>/dev/null || true; pkill -f 'cloudflared tunnel --url http://127.0.0.1:18765' 2>/dev/null || true", shell=True)
 log_f = open("/tmp/colabstudio_agent.log", "w", encoding="utf-8")
 agent_env = dict(os.environ)
 agent_env["COLABSTUDIO_AGENT_TOKEN"] = {agent_token!r}
@@ -227,7 +221,31 @@ subprocess.Popen(
     env=agent_env,
     stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True
 )
-time.sleep(1.5)
+_bg_cmds = []
+_need_apt = [p for p, b in (("aria2", "aria2c"), ("zstd", "zstd")) if not shutil.which(b)]
+if _need_apt:
+    _bg_cmds.append(f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {{' '.join(_need_apt)}}")
+_need_py = [p for p in ("huggingface_hub", "hf_transfer") if importlib.util.find_spec(p) is None]
+if _need_py:
+    _uv = shutil.which("uv")
+    _bg_cmds.append(f"{{_uv}} pip install --system -q {{' '.join(_need_py)}}" if _uv else f"{{sys.executable}} -m pip install -q {{' '.join(_need_py)}}")
+if _bg_cmds:
+    _bg_log = open("/tmp/colabstudio_tools_install.log", "w", encoding="utf-8")
+    subprocess.Popen(["bash", "-c", " ; ".join(_bg_cmds)], stdout=_bg_log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+
+if {tunnel_provider!r} == "ngrok":
+    if importlib.util.find_spec("pyngrok") is None:
+        _uv = shutil.which("uv")
+        subprocess.run(([_uv, "pip", "install", "--system", "-q", "pyngrok"] if _uv else [sys.executable, "-m", "pip", "install", "-q", "pyngrok"]), check=False)
+elif not os.path.exists("/usr/local/bin/cloudflared"):
+    subprocess.run("curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared", shell=True)
+
+_wait_end = time.time() + 5.0
+while time.time() < _wait_end:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+        if _s.connect_ex(("127.0.0.1", 18765)) == 0:
+            break
+    time.sleep(0.05)
 {tunnel_code}
 payload = {{"v": 1, "agent_url": public_url, "agent_token": {agent_token!r}, "drive_root": {drive_root!r}}}
 code = "COLABSTUDIO://" + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()

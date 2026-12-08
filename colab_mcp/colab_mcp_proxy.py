@@ -168,21 +168,34 @@ def compact_json(raw_text: str) -> str:
   return json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
 
 
+_PROXY_CACHE_LOCK = threading.Lock()
+_PROXY_CACHE_TS = 0.0
+_PROXY_CACHE_VAL: str | None = None
+_PROXY_CACHE_TTL_SEC = 5.0
+
+
 def resolve_httpx_proxy(target_url: str) -> str | None:
   """Return Windows system proxy URL for remote targets when no env proxy is set."""
+  global _PROXY_CACHE_TS, _PROXY_CACHE_VAL
   host = (urlparse(target_url).hostname or "").lower()
   if host in ("localhost", "127.0.0.1", "::1"):
     return None
   for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
     if os.environ.get(key):
       return None
+  now = time.monotonic()
+  with _PROXY_CACHE_LOCK:
+    if now - _PROXY_CACHE_TS < _PROXY_CACHE_TTL_SEC:
+      return _PROXY_CACHE_VAL
   proxies = urllib.request.getproxies()
   proxy = proxies.get("https") or proxies.get("http") or proxies.get("all")
-  if not proxy:
-    return None
-  if "://" not in proxy:
+  if proxy and "://" not in proxy:
     proxy = f"http://{proxy}"
-  return proxy
+  result = proxy or None
+  with _PROXY_CACHE_LOCK:
+    _PROXY_CACHE_VAL = result
+    _PROXY_CACHE_TS = now
+  return result
 
 
 class McpBridge:

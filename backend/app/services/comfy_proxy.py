@@ -11,17 +11,22 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import hashlib
+import importlib.util
 import json
 import os
+from pathlib import Path
+import re
 import socket
 import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import httpx
 import uvicorn
 import websockets
@@ -29,6 +34,15 @@ import websockets
 from .. import config
 from .gallery_store import save_gallery_item
 from .store import get_setting_value
+
+_HAS_H2 = importlib.util.find_spec("h2") is not None
+_HASHED_ASSET_RE = re.compile(
+    r"^assets/.+[-_.][a-z0-9_-]{6,}\.(js|mjs|css|woff2?|ttf|eot|svg|png|webp|ico|wasm)$",
+    re.IGNORECASE,
+)
+_VIEW_CACHE_TTL_SEC = 120.0
+_DISK_CACHE_MAX_BYTES = 192 * 1024 * 1024
+_DISK_CACHE_MAX_ITEM_BYTES = 20 * 1024 * 1024
 
 if str(config.PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(config.PROJECT_ROOT))
@@ -148,19 +162,19 @@ BRIDGE_JS = r"""
       if (a && typeof a.graphToPrompt === "function" && typeof a.loadGraphData === "function" && a.graph) {
         var hasNodes = Boolean(a.graph._nodes && a.graph._nodes.length > 0);
         if (!_csReadySince) _csReadySince = Date.now();
-        // Wait until ComfyUI finishes mounting its initial default graph (or 2.5s after app appears)
-        if (hasNodes || Date.now() - _csReadySince >= 2500) {
+        // Wait briefly until ComfyUI finishes mounting its initial default graph (or 600ms after app appears)
+        if (hasNodes || Date.now() - _csReadySince >= 600) {
           clearInterval(_csTimer);
           setTimeout(function () {
             try {
               window.parent.postMessage({ type: "CS_APP_READY" }, "*");
             } catch (_) {}
-          }, 400);
+          }, 100);
         }
-      } else if (_csPollCount > 300) {
+      } else if (_csPollCount > 1500) {
         clearInterval(_csTimer);
       }
-    }, 500);
+    }, 100);
   }
 })();
 """.strip()
@@ -211,10 +225,16 @@ class ComfyProxyManager:
             "updated_at": 0.0,
         }
         self._ws_connected_clients: int = 0
-        # In-memory LRU cache for immutable static ComfyUI frontend assets (hashed /assets/*, fonts, icons)
+        self._prompt_done_events: dict[str, threading.Event] = {}
+        # In-memory LRU cache for static ComfyUI frontend assets (hashed /assets/*, fonts, icons, extensions)
         self._asset_cache: OrderedDict[str, tuple[int, dict[str, str], bytes]] = OrderedDict()
         self._asset_cache_bytes: int = 0
-        self._asset_cache_max_bytes: int = 96 * 1024 * 1024
+        self._asset_cache_max_bytes: int = 160 * 1024 * 1024
+        # Short-lived LRU cache for /view media already fetched by WS auto-capture (avoids double cross-ocean download)
+        self._view_cache: OrderedDict[str, tuple[float, str, bytes]] = OrderedDict()
+        self._view_cache_bytes: int = 0
+        self._view_cache_max_bytes: int = 64 * 1024 * 1024
+        self._disk_evict_counter: int = 0
         self._app: FastAPI = create_proxy_app(self)
 
     @property
@@ -238,8 +258,150 @@ class ComfyProxyManager:
             self._upstream_url = clean
             self._instance_id = instance_id if clean else ""
             if changed:
-                self._asset_cache.clear()
-                self._asset_cache_bytes = 0
+                # Keep immutable hashed asset entries (keyed by "immutable|...") across Colab restarts!
+                kept: OrderedDict[str, tuple[int, dict[str, str], bytes]] = OrderedDict()
+                kept_bytes = 0
+                for k, v in self._asset_cache.items():
+                    if k.startswith("immutable|"):
+                        kept[k] = v
+                        kept_bytes += len(v[2])
+                self._asset_cache = kept
+                self._asset_cache_bytes = kept_bytes
+                self._view_cache.clear()
+                self._view_cache_bytes = 0
+
+    def has_ws_clients(self) -> bool:
+        with self._lock:
+            return self._ws_connected_clients > 0
+
+    def get_prompt_done_event(self, prompt_id: str) -> threading.Event:
+        with self._lock:
+            ev = self._prompt_done_events.get(prompt_id)
+            if ev is None:
+                ev = threading.Event()
+                self._prompt_done_events[prompt_id] = ev
+            return ev
+
+    def notify_prompt_done(self, prompt_id: str) -> None:
+        if not prompt_id:
+            return
+        with self._lock:
+            ev = self._prompt_done_events.get(prompt_id)
+            if ev is not None:
+                ev.set()
+
+    def clear_prompt_done_event(self, prompt_id: str) -> None:
+        with self._lock:
+            self._prompt_done_events.pop(prompt_id, None)
+
+    def _disk_cache_dir(self) -> Path:
+        return config.DATA_DIR / "proxy_asset_cache"
+
+    def _disk_cache_paths(self, full_path: str) -> tuple[Path, Path]:
+        digest = hashlib.sha256(full_path.encode("utf-8")).hexdigest()
+        root = self._disk_cache_dir()
+        return root / f"{digest}.bin", root / f"{digest}.meta"
+
+    def get_disk_cached_asset(self, full_path: str) -> tuple[int, dict[str, str], bytes] | None:
+        try:
+            bin_p, meta_p = self._disk_cache_paths(full_path)
+            if not (bin_p.is_file() and meta_p.is_file()):
+                return None
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            if meta.get("path") != full_path:
+                return None
+            data = bin_p.read_bytes()
+            if not data:
+                return None
+            try:
+                os.utime(bin_p, None)
+            except OSError:
+                pass
+            return int(meta.get("status") or 200), dict(meta.get("headers") or {}), data
+        except Exception:
+            return None
+
+    def put_disk_cached_asset(self, full_path: str, status: int, headers: dict[str, str], data: bytes) -> None:
+        sz = len(data)
+        if status != 200 or sz == 0 or sz > _DISK_CACHE_MAX_ITEM_BYTES:
+            return
+        try:
+            root = self._disk_cache_dir()
+            root.mkdir(parents=True, exist_ok=True)
+            bin_p, meta_p = self._disk_cache_paths(full_path)
+            if bin_p.is_file() and meta_p.is_file() and bin_p.stat().st_size == sz:
+                return
+            tok = uuid4().hex[:8]
+            tmp_bin = bin_p.with_name(f"{bin_p.name}.{tok}.tmp")
+            tmp_meta = meta_p.with_name(f"{meta_p.name}.{tok}.tmp")
+            try:
+                tmp_bin.write_bytes(data)
+                tmp_meta.write_text(
+                    json.dumps({"path": full_path, "status": status, "headers": headers}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_bin, bin_p)
+                os.replace(tmp_meta, meta_p)
+            finally:
+                tmp_bin.unlink(missing_ok=True)
+                tmp_meta.unlink(missing_ok=True)
+            self._disk_evict_counter += 1
+            if self._disk_evict_counter % 24 == 0:
+                self._evict_disk_cache_if_needed(root)
+        except Exception:
+            pass
+
+    def _evict_disk_cache_if_needed(self, root: Path) -> None:
+        try:
+            entries: list[tuple[float, int, Path]] = []
+            total = 0
+            with os.scandir(root) as it:
+                for de in it:
+                    if de.name.endswith(".bin") and de.is_file():
+                        st = de.stat()
+                        entries.append((st.st_mtime, st.st_size, Path(de.path)))
+                        total += st.st_size
+            if total <= _DISK_CACHE_MAX_BYTES:
+                return
+            entries.sort(key=lambda x: x[0])
+            target = int(_DISK_CACHE_MAX_BYTES * 0.8)
+            for _mt, sz, bp in entries:
+                if total <= target:
+                    break
+                bp.unlink(missing_ok=True)
+                bp.with_suffix(".meta").unlink(missing_ok=True)
+                total -= sz
+        except OSError:
+            pass
+
+    def get_cached_view(self, key: str) -> tuple[str, bytes] | None:
+        now = time.monotonic()
+        with self._lock:
+            hit = self._view_cache.get(key)
+            if hit is None:
+                return None
+            exp, ctype, data = hit
+            if now > exp:
+                self._view_cache.pop(key, None)
+                self._view_cache_bytes -= len(data)
+                return None
+            self._view_cache.move_to_end(key)
+            return ctype, data
+
+    def put_cached_view(self, key: str, ctype: str, data: bytes) -> None:
+        sz = len(data)
+        if sz == 0 or sz > 24 * 1024 * 1024:
+            return
+        exp = time.monotonic() + _VIEW_CACHE_TTL_SEC
+        with self._lock:
+            old = self._view_cache.pop(key, None)
+            if old is not None:
+                self._view_cache_bytes -= len(old[2])
+            while self._view_cache and (self._view_cache_bytes + sz > self._view_cache_max_bytes or len(self._view_cache) >= 32):
+                _, evicted = self._view_cache.popitem(last=False)
+                self._view_cache_bytes -= len(evicted[2])
+            self._view_cache[key] = (exp, ctype, data)
+            self._view_cache_bytes += sz
 
     def get_cached_asset(self, key: str) -> tuple[int, dict[str, str], bytes] | None:
         with self._lock:
@@ -404,7 +566,11 @@ def _is_local_host(request_host: str, client_host: str | None) -> bool:
 
 
 async def _capture_executed_outputs(
-    manager: ComfyProxyManager, upstream: str, prompt_id: str, output: dict[str, Any]
+    manager: ComfyProxyManager,
+    upstream: str,
+    prompt_id: str,
+    output: dict[str, Any],
+    http_client: httpx.AsyncClient | None = None,
 ) -> None:
     try:
         if get_setting_value("auto_save_gallery") == "0":
@@ -427,8 +593,7 @@ async def _capture_executed_outputs(
     if meta.get("source") in ("api", "app"):
         return
 
-    proxy_url = resolve_httpx_proxy(upstream)
-    async with httpx.AsyncClient(proxy=proxy_url, timeout=90.0, follow_redirects=True) as client:
+    async def _run(client: httpx.AsyncClient) -> None:
         for item in entries:
             fname = str(item.get("filename") or "")
             sub = str(item.get("subfolder") or "")
@@ -438,10 +603,14 @@ async def _capture_executed_outputs(
                 continue
             qs = urlencode({"filename": fname, "subfolder": sub, "type": ftype})
             try:
-                resp = await client.get(f"{upstream}/view?{qs}")
+                resp = await client.get(f"{upstream}/view?{qs}", timeout=90.0)
                 if resp.status_code != 200 or not resp.content:
                     continue
-                save_gallery_item(
+                ctype = resp.headers.get("content-type") or "application/octet-stream"
+                # Warm /view LRU cache so browser viewing the same output hits localhost memory at 0ms!
+                manager.put_cached_view(f"{upstream}|{fname}|{sub}|{ftype}", ctype, resp.content)
+                await asyncio.to_thread(
+                    save_gallery_item,
                     resp.content,
                     filename=fname,
                     source=meta.get("source") or "comfy",
@@ -453,6 +622,13 @@ async def _capture_executed_outputs(
                 )
             except Exception:
                 continue
+
+    if http_client is not None and not http_client.is_closed:
+        await _run(http_client)
+        return
+    proxy_url = resolve_httpx_proxy(upstream)
+    async with httpx.AsyncClient(proxy=proxy_url, http2=_HAS_H2, timeout=90.0, follow_redirects=True) as client:
+        await _run(client)
 
 
 def _inject_bridge_into_html(raw: bytes) -> bytes:
@@ -471,9 +647,13 @@ def _inject_bridge_into_html(raw: bytes) -> bytes:
     return text.encode("utf-8")
 
 
+def _is_immutable_hashed_asset(full_path: str) -> bool:
+    return bool(_HASHED_ASSET_RE.match(full_path))
+
+
 def _is_cacheable_static_path(full_path: str) -> bool:
     low = full_path.lower()
-    if low.startswith(("assets/", "fonts/", "lib/", "scripts/")):
+    if low.startswith(("assets/", "fonts/", "lib/", "scripts/", "extensions/")):
         return low.endswith((".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".eot", ".svg", ".png", ".webp", ".ico", ".wasm", ".json"))
     if low in ("materialdesignicons.min.css", "favicon.ico") or low.endswith((".woff2", ".woff", ".ttf")):
         return True
@@ -482,8 +662,9 @@ def _is_cacheable_static_path(full_path: str) -> bool:
 
 def create_proxy_app(manager: ComfyProxyManager) -> FastAPI:
     proxy_app = FastAPI(title="ColabStudio ComfyUI Proxy", docs_url=None, redoc_url=None)
-    # Persistent per-(event_loop, proxy_url) keep-alive pools avoid 100+ TLS handshakes loading ComfyUI assets!
+    # Persistent per-(event_loop, proxy_url) keep-alive pools (HTTP/2 when h2 is installed)
     http_pools: dict[tuple[int, str | None], httpx.AsyncClient] = {}
+    inflight_assets: dict[tuple[int, str], asyncio.Future[tuple[int, dict[str, str], bytes]]] = {}
 
     def _get_http_client(proxy_url: str | None) -> httpx.AsyncClient:
         loop_id = id(asyncio.get_running_loop())
@@ -492,6 +673,7 @@ def create_proxy_app(manager: ComfyProxyManager) -> FastAPI:
         if client is None or client.is_closed:
             client = httpx.AsyncClient(
                 proxy=proxy_url,
+                http2=_HAS_H2,
                 limits=httpx.Limits(
                     max_connections=64,
                     max_keepalive_connections=32,
@@ -581,20 +763,31 @@ def create_proxy_app(manager: ComfyProxyManager) -> FastAPI:
                                     )
                                 elif etype == "executing":
                                     node_id = data.get("node")
+                                    pid = str(data.get("prompt_id") or "")
                                     manager.update_progress(
                                         {
                                             "executing": node_id is not None,
-                                            "prompt_id": str(data.get("prompt_id") or ""),
+                                            "prompt_id": pid,
                                             "node": str(node_id or ""),
                                             "value": 0 if node_id is None else manager._live_progress.get("value", 0),
                                             "max": 0 if node_id is None else manager._live_progress.get("max", 0),
                                         }
                                     )
+                                    if node_id is None and pid:
+                                        manager.notify_prompt_done(pid)
                                 elif etype == "executed" and isinstance(data.get("output"), dict):
                                     pid = str(data.get("prompt_id") or "")
+                                    manager.notify_prompt_done(pid)
+                                    shared_client = _get_http_client(resolve_httpx_proxy(upstream))
                                     asyncio.create_task(
-                                        _capture_executed_outputs(manager, upstream, pid, data["output"])
+                                        _capture_executed_outputs(
+                                            manager, upstream, pid, data["output"], http_client=shared_client
+                                        )
                                     )
+                                elif etype == "execution_error":
+                                    pid = str(data.get("prompt_id") or "")
+                                    if pid:
+                                        manager.notify_prompt_done(pid)
                             except Exception:
                                 pass
 
@@ -657,13 +850,51 @@ def create_proxy_app(manager: ComfyProxyManager) -> FastAPI:
 
         qs = request.url.query
         target = f"{upstream}/{full_path}" + (f"?{qs}" if qs else "")
+
+        # Fast-path 1: /view media hit in short-lived memory cache (already pulled by WS gallery capture)
+        is_view_get = request.method == "GET" and full_path in ("view", "api/view")
+        if is_view_get and not request.headers.get("range"):
+            qp = request.query_params
+            if not qp.get("preview") and not qp.get("channel"):
+                vkey = f"{upstream}|{qp.get('filename', '')}|{qp.get('subfolder', '')}|{qp.get('type', 'output')}"
+                vhit = manager.get_cached_view(vkey)
+                if vhit is not None:
+                    v_ctype, v_bytes = vhit
+                    return Response(
+                        content=v_bytes,
+                        status_code=200,
+                        media_type=v_ctype,
+                        headers={"Cache-Control": "private, max-age=300", "X-CS-Cache": "view-hit"},
+                    )
+
+        # Fast-path 2: Static asset LRU (memory + persistent disk cache for content-hashed Vite bundles)
         cacheable = request.method == "GET" and _is_cacheable_static_path(full_path)
-        cache_key = f"{upstream}|{full_path}?{qs}"
+        immutable = cacheable and (not qs) and _is_immutable_hashed_asset(full_path)
+        cache_key = f"immutable|{full_path}" if immutable else f"{upstream}|{full_path}?{qs}"
+        loop_id = id(asyncio.get_running_loop())
+        sf_key = (loop_id, cache_key)
+        sf_owner: asyncio.Future[tuple[int, dict[str, str], bytes]] | None = None
         if cacheable:
             hit = manager.get_cached_asset(cache_key)
             if hit is not None:
                 c_status, c_headers, c_bytes = hit
                 return Response(content=c_bytes, status_code=c_status, headers=dict(c_headers))
+            if immutable:
+                disk_hit = await asyncio.to_thread(manager.get_disk_cached_asset, full_path)
+                if disk_hit is not None:
+                    d_status, d_headers, d_bytes = disk_hit
+                    manager.put_cached_asset(cache_key, d_status, d_headers, d_bytes)
+                    return Response(content=d_bytes, status_code=d_status, headers=dict(d_headers))
+            # Singleflight dedup for concurrent requests hitting the exact same static asset
+            pending_fut = inflight_assets.get(sf_key)
+            if pending_fut is not None and not pending_fut.done():
+                try:
+                    c_status, c_headers, c_bytes = await pending_fut
+                    return Response(content=c_bytes, status_code=c_status, headers=dict(c_headers))
+                except Exception:
+                    pass
+            sf_owner = asyncio.get_running_loop().create_future()
+            inflight_assets[sf_key] = sf_owner
 
         req_headers = {
             k: v
@@ -672,7 +903,39 @@ def create_proxy_app(manager: ComfyProxyManager) -> FastAPI:
             and k.lower() not in ("host", "accept-encoding", "content-length", "if-none-match", "if-modified-since")
         }
         # Always request gzip/deflate from upstream so Cloudflare shrinks multi-MB ComfyUI JS/CSS bundles ~4-5x.
-        req_headers["Accept-Encoding"] = "gzip, deflate"
+        # For /view media streaming, keep identity encoding so Content-Length and byte Range offsets stay exact.
+        req_headers["Accept-Encoding"] = "identity" if is_view_get else "gzip, deflate"
+
+        # Fast-path 3: Stream /view media responses (instant TTFB + Range seeking for large MP4/PNG)
+        if is_view_get:
+            proxy_url = resolve_httpx_proxy(target)
+            client = _get_http_client(proxy_url)
+            stream_timeout = httpx.Timeout(connect=12.0, read=180.0, write=60.0, pool=20.0)
+            try:
+                up_req = client.build_request("GET", target, headers=req_headers, timeout=stream_timeout)
+                up_resp = await client.send(up_req, stream=True)
+            except httpx.RequestError as exc:
+                return JSONResponse(
+                    {"detail": f"无法转发请求到远端 ComfyUI: {exc or type(exc).__name__}"},
+                    status_code=502,
+                )
+            has_ce = bool((up_resp.headers.get("content-encoding") or "").strip())
+            skip_hdrs = {"content-encoding", "etag"} | ({"content-length"} if has_ce else set())
+            out_headers = {
+                k: v
+                for k, v in up_resp.headers.items()
+                if k.lower() not in HOP_BY_HOP and k.lower() not in skip_hdrs
+            }
+
+            async def _iter_stream():
+                try:
+                    async for chunk in up_resp.aiter_bytes(131072):
+                        yield chunk
+                finally:
+                    await up_resp.aclose()
+
+            return StreamingResponse(_iter_stream(), status_code=up_resp.status_code, headers=out_headers)
+
         body = await request.body()
         is_idempotent = request.method in ("GET", "HEAD", "OPTIONS")
         attempts = 3 if is_idempotent else 1
@@ -685,58 +948,76 @@ def create_proxy_app(manager: ComfyProxyManager) -> FastAPI:
             write=120.0,
             pool=20.0,
         )
-        for attempt in range(attempts):
-            try:
-                client = _get_http_client(proxy_url)
-                resp = await client.request(
-                    request.method,
-                    target,
-                    headers=req_headers,
-                    content=body if body else None,
-                    timeout=req_timeout,
-                )
-                last_err = None
-                break
-            except httpx.RequestError as exc:
-                last_err = exc
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(0.35 * (attempt + 1))
+        try:
+            for attempt in range(attempts):
+                try:
+                    client = _get_http_client(proxy_url)
+                    resp = await client.request(
+                        request.method,
+                        target,
+                        headers=req_headers,
+                        content=body if body else None,
+                        timeout=req_timeout,
+                    )
+                    last_err = None
+                    break
+                except httpx.RequestError as exc:
+                    last_err = exc
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(0.25 * (attempt + 1))
 
-        if resp is None:
-            return JSONResponse(
-                {"detail": f"无法转发请求到远端 ComfyUI: {last_err or type(last_err).__name__}"},
-                status_code=502,
-            )
+            if resp is None:
+                err_msg = f"无法转发请求到远端 ComfyUI: {last_err or type(last_err).__name__}"
+                if sf_owner is not None and not sf_owner.done():
+                    sf_owner.set_exception(RuntimeError(err_msg))
+                return JSONResponse({"detail": err_msg}, status_code=502)
 
-        # Record prompt_id -> prompt/workflow metadata when user clicks Queue Prompt in native ComfyUI
-        if full_path in ("prompt", "api/prompt") and request.method == "POST" and resp.status_code == 200:
-            try:
-                req_json = json.loads(body.decode("utf-8"))
-                res_json = resp.json()
-                pid = str(res_json.get("prompt_id") or "")
-                extra_png = (req_json.get("extra_data") or {}).get("extra_pnginfo") or {}
-                wf = extra_png.get("workflow") if isinstance(extra_png, dict) else None
-                pr = req_json.get("prompt") if isinstance(req_json.get("prompt"), dict) else None
-                if pid:
-                    manager.remember_prompt(pid, prompt=pr, workflow=wf, source="comfy")
-            except Exception:
-                pass
+            # Record prompt_id -> prompt/workflow metadata when user clicks Queue Prompt in native ComfyUI
+            if full_path in ("prompt", "api/prompt") and request.method == "POST" and resp.status_code == 200:
+                try:
+                    req_json = json.loads(body.decode("utf-8"))
+                    res_json = resp.json()
+                    pid = str(res_json.get("prompt_id") or "")
+                    extra_png = (req_json.get("extra_data") or {}).get("extra_pnginfo") or {}
+                    wf = extra_png.get("workflow") if isinstance(extra_png, dict) else None
+                    pr = req_json.get("prompt") if isinstance(req_json.get("prompt"), dict) else None
+                    if pid:
+                        manager.remember_prompt(pid, prompt=pr, workflow=wf, source="comfy")
+                except Exception:
+                    pass
 
-        out_headers = {
-            k: v
-            for k, v in resp.headers.items()
-            if k.lower() not in HOP_BY_HOP and k.lower() not in ("content-encoding", "content-length", "etag")
-        }
-        content = resp.content
-        ctype = (resp.headers.get("content-type") or "").lower()
-        if request.method == "GET" and full_path in ("", "index.html") and "text/html" in ctype:
-            content = _inject_bridge_into_html(content)
-        elif cacheable and resp.status_code == 200:
-            if full_path.lower().startswith("assets/"):
-                out_headers["Cache-Control"] = "public, max-age=86400"
-            manager.put_cached_asset(cache_key, resp.status_code, dict(out_headers), content)
+            out_headers = {
+                k: v
+                for k, v in resp.headers.items()
+                if k.lower() not in HOP_BY_HOP and k.lower() not in ("content-encoding", "content-length", "etag")
+            }
+            content = resp.content
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if request.method == "GET" and full_path in ("", "index.html") and "text/html" in ctype:
+                content = _inject_bridge_into_html(content)
+            elif cacheable and resp.status_code == 200:
+                if immutable:
+                    out_headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                elif full_path.lower().startswith("assets/"):
+                    out_headers["Cache-Control"] = "public, max-age=86400"
+                else:
+                    out_headers["Cache-Control"] = "public, max-age=3600"
+                hdr_copy = dict(out_headers)
+                manager.put_cached_asset(cache_key, resp.status_code, hdr_copy, content)
+                if immutable:
+                    asyncio.create_task(
+                        asyncio.to_thread(manager.put_disk_cached_asset, full_path, resp.status_code, hdr_copy, content)
+                    )
+            if sf_owner is not None and not sf_owner.done():
+                sf_owner.set_result((resp.status_code, dict(out_headers), content))
 
-        return Response(content=content, status_code=resp.status_code, headers=out_headers)
+            return Response(content=content, status_code=resp.status_code, headers=out_headers)
+        finally:
+            if sf_owner is not None:
+                if inflight_assets.get(sf_key) is sf_owner:
+                    inflight_assets.pop(sf_key, None)
+                if not sf_owner.done():
+                    sf_owner.cancel()
 
     return proxy_app
 

@@ -262,13 +262,27 @@ def save_gallery_item(
     return _row_to_item(row)
 
 
+_GALLERY_META_COLS = (
+    "id, sha256, filename, mime, kind, bytes, width, height, "
+    "source, app_id, app_name, prompt_id, prompt_summary, seed, "
+    "(workflow_json != '') AS has_workflow, (prompt_json != '') AS has_prompt, "
+    "drive_file_id, favorite, created_at"
+)
+
+
 def _row_to_item(row: Any, include_graphs: bool = False) -> dict[str, Any]:
     d = dict(row)
-    wf_raw = d.pop("workflow_json", "")
-    pr_raw = d.pop("prompt_json", "")
+    if "workflow_json" in d or "prompt_json" in d:
+        wf_raw = d.pop("workflow_json", "")
+        pr_raw = d.pop("prompt_json", "")
+        d["has_workflow"] = bool(wf_raw)
+        d["has_prompt"] = bool(pr_raw)
+    else:
+        wf_raw = ""
+        pr_raw = ""
+        d["has_workflow"] = bool(d.get("has_workflow"))
+        d["has_prompt"] = bool(d.get("has_prompt"))
     d["favorite"] = bool(d.get("favorite"))
-    d["has_workflow"] = bool(wf_raw)
-    d["has_prompt"] = bool(pr_raw)
     d["url"] = f"/api/gallery/{d['id']}/file"
     if include_graphs:
         try:
@@ -316,15 +330,29 @@ def list_gallery(
     params.extend([max(1, min(limit, 500)), max(0, offset)])
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM hub_gallery {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT {_GALLERY_META_COLS} FROM hub_gallery {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             params,
         ).fetchall()
     return [_row_to_item(r) for r in rows]
 
 
-def get_gallery_item(item_id: str, include_graphs: bool = True) -> dict[str, Any]:
+def get_gallery_items_bulk(item_ids: list[str]) -> dict[str, dict[str, Any]]:
+    clean = [str(i) for i in dict.fromkeys(item_ids) if i]
+    if not clean:
+        return {}
+    placeholders = ",".join("?" for _ in clean)
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM hub_gallery WHERE id=?", (item_id,)).fetchone()
+        rows = conn.execute(
+            f"SELECT {_GALLERY_META_COLS} FROM hub_gallery WHERE id IN ({placeholders})",
+            clean,
+        ).fetchall()
+    return {str(r["id"]): _row_to_item(r) for r in rows}
+
+
+def get_gallery_item(item_id: str, include_graphs: bool = True) -> dict[str, Any]:
+    cols = "*" if include_graphs else _GALLERY_META_COLS
+    with get_conn() as conn:
+        row = conn.execute(f"SELECT {cols} FROM hub_gallery WHERE id=?", (item_id,)).fetchone()
     if not row:
         raise HTTPException(404, "作品不存在")
     return _row_to_item(row, include_graphs=include_graphs)
@@ -338,7 +366,7 @@ def toggle_favorite(item_id: str, favorite: bool) -> dict[str, Any]:
         )
         if cur.rowcount == 0:
             raise HTTPException(404, "作品不存在")
-        row = conn.execute("SELECT * FROM hub_gallery WHERE id=?", (item_id,)).fetchone()
+        row = conn.execute(f"SELECT {_GALLERY_META_COLS} FROM hub_gallery WHERE id=?", (item_id,)).fetchone()
     return _row_to_item(row)
 
 

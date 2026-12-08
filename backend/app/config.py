@@ -26,12 +26,18 @@ DEFAULT_MODEL_DIR_MAP: dict[str, str] = {
     "diffusion_models": "models/diffusion_models",
     "unet": "models/unet",
     "text_encoders": "models/text_encoders",
+    "clip": "models/clip",
     "vae": "models/vae",
     "loras": "models/loras",
     "controlnet": "models/controlnet",
+    "model_patches": "models/model_patches",
     "upscale_models": "models/upscale_models",
+    "latent_upscale_models": "models/latent_upscale_models",
     "clip_vision": "models/clip_vision",
+    "audio_encoders": "models/audio_encoders",
     "embeddings": "models/embeddings",
+    "sams": "models/sams",
+    "LLM": "models/LLM",
     "gguf": "models/gguf",
 }
 

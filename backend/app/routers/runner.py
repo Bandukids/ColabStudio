@@ -6,7 +6,7 @@ import asyncio
 import json
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -114,7 +114,8 @@ async def runner_events(request: Request) -> StreamingResponse:
                     yield f"data: {json.dumps(st, ensure_ascii=False)}\n\n"
                 else:
                     yield ": keepalive\n\n"
-                await asyncio.sleep(1.5 if st["busy"] or st["proxy"]["live_progress"].get("executing") else 3.5)
+                wait_s = 0.8 if st["busy"] or st["proxy"]["live_progress"].get("executing") else 4.0
+                await run_in_threadpool(lifecycle.wait_for_change, st["version"], wait_s)
         except asyncio.CancelledError:
             return
 
@@ -126,8 +127,8 @@ async def runner_events(request: Request) -> StreamingResponse:
 
 
 @router.get("/cache/overview")
-def cache_overview() -> dict[str, Any]:
-    return drive_cache.get_cache_overview()
+def cache_overview(refresh: bool = Query(default=False)) -> dict[str, Any]:
+    return drive_cache.get_cache_overview(force_refresh=refresh)
 
 
 @router.post("/cache/snapshot/save")
@@ -165,12 +166,12 @@ async def cache_backup_model(body: BackupModelRequest) -> dict[str, Any]:
     inst = fetch_instance(inst_id)
     if not inst:
         raise HTTPException(404, "实例不存在")
-    folders = await run_in_threadpool(drive_cache.ensure_cache_folders)
+    cat_folder_id = await run_in_threadpool(drive_cache.ensure_model_category_folder, body.category)
     tok = await run_in_threadpool(drive_cache.get_short_lived_access_token)
     client = AgentClient(inst["agent_url"], inst["agent_token"])
     res = await client.push_drive_model(
         src_path=body.src_path,
-        folder_id=folders["models"],
+        folder_id=cat_folder_id,
         filename=body.filename,
         access_token=tok["access_token"],
         category=body.category,
@@ -178,4 +179,5 @@ async def cache_backup_model(body: BackupModelRequest) -> dict[str, Any]:
     drive_cache._record_cache_entry(
         "model", "", body.category, res["filename"], res["drive_file_id"], res["size_bytes"]
     )
+    drive_cache.invalidate_cache_overview()
     return res

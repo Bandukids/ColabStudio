@@ -31,8 +31,10 @@ MODEL_FIELD_CATEGORY: dict[str, str] = {
     "clip_name2": "text_encoders",
     "clip_name3": "text_encoders",
     "control_net_name": "controlnet",
+    "audio_encoder_name": "audio_encoders",
+    "clip_vision_name": "clip_vision",
     "style_model_name": "style_models",
-    "gligen_name": "checkpoints",
+    "gligen_name": "gligen",
     "ipadapter_file": "ipadapter",
 }
 

@@ -190,6 +190,7 @@ export const Gallery: React.FC<GalleryProps> = ({
                       muted
                       loop
                       playsInline
+                      preload="metadata"
                       className="h-full w-full object-contain transition duration-300 group-hover:scale-[1.02]"
                     />
                     <span className="pointer-events-none absolute left-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-white">
@@ -202,6 +203,7 @@ export const Gallery: React.FC<GalleryProps> = ({
                     src={item.url}
                     alt={item.filename}
                     loading="lazy"
+                    decoding="async"
                     className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
                   />
                 )}

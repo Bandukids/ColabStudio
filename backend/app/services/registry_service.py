@@ -20,7 +20,7 @@ from colab_mcp.colab_mcp_proxy import resolve_httpx_proxy
 
 MODEL_EXTENSIONS = (".gguf", ".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".onnx")
 QUANT_PATTERN = re.compile(
-    r"(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|FP16|FP8|F16|F32|mmproj)",
+    r"(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|INT8_CONVROT|NVFP4(?:_AWQ)?|MXFP8|W[46]A8(?:_GPTQ)?|FP8_SCALED|FP8_MIXED|FP4_MIXED|BF16|FP16|FP8|FP32|F16|F32|mmproj)",
     re.IGNORECASE,
 )
 
@@ -31,6 +31,7 @@ _registry_cache: dict[str, Any] = {"ts": 0.0, "items": []}
 
 def guess_hf_file_meta(path: str) -> dict[str, Any]:
     lower = path.lower()
+    norm = f"/{lower.strip('/')}/"
     fname = Path(path).name
     quant_match = QUANT_PATTERN.search(fname)
     quant = quant_match.group(1).upper() if quant_match else ""
@@ -42,22 +43,43 @@ def guess_hf_file_meta(path: str) -> dict[str, Any]:
             "is_mmproj": "mmproj" in lower,
         }
 
-    if "lora" in lower:
-        cat = "loras"
-    elif "vae" in lower or fname.lower().startswith("ae."):
-        cat = "vae"
-    elif any(k in lower for k in ("t5xxl", "clip_l", "clip_g", "text_encoder", "umt5")):
-        cat = "text_encoders"
-    elif "controlnet" in lower or "control-" in lower:
-        cat = "controlnet"
-    elif any(k in lower for k in ("upscale", "ultrasharp", "esrgan", "remacri")):
-        cat = "upscale_models"
-    elif "unet" in lower or "diffusion_model" in lower:
-        cat = "diffusion_models"
-    elif "clip_vision" in lower:
-        cat = "clip_vision"
-    else:
-        cat = "checkpoints"
+    cat = ""
+    for folder in (
+        "latent_upscale_models",
+        "model_patches",
+        "audio_encoders",
+        "diffusion_models",
+        "text_encoders",
+        "upscale_models",
+        "clip_vision",
+        "checkpoints",
+        "controlnet",
+        "embeddings",
+        "loras",
+        "unet",
+        "vae",
+        "sams",
+    ):
+        if f"/{folder}/" in norm:
+            cat = folder
+            break
+    if not cat:
+        if "lora" in lower:
+            cat = "loras"
+        elif "vae" in lower or fname.lower().startswith("ae."):
+            cat = "vae"
+        elif any(k in lower for k in ("t5xxl", "clip_l", "clip_g", "text_encoder", "umt5")):
+            cat = "text_encoders"
+        elif "controlnet" in lower or "control-" in lower:
+            cat = "controlnet"
+        elif any(k in lower for k in ("upscale", "ultrasharp", "esrgan", "remacri")):
+            cat = "upscale_models"
+        elif "unet" in lower or "diffusion_model" in lower:
+            cat = "diffusion_models"
+        elif "clip_vision" in lower:
+            cat = "clip_vision"
+        else:
+            cat = "checkpoints"
 
     return {
         "app": "comfyui",

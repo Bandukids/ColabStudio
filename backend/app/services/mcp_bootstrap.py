@@ -42,17 +42,20 @@ def wait_for_runtime_ready(
     client: ColabMcpClient,
     runtime_name: str,
     timeout_sec: float = 180.0,
-    poll_interval: float = 2.0,
+    poll_interval: float = 0.6,
 ) -> dict[str, Any]:
     rt = normalize_runtime_name(runtime_name)
     deadline = time.time() + timeout_sec
     last_rt: dict[str, Any] = {}
+    attempt = 0
     while time.time() < deadline:
+        attempt += 1
+        sleep_s = min(1.8, poll_interval + (attempt - 1) * 0.25)
         try:
             last_rt = client.get_runtime(rt)
         except ColabMcpError as exc:
             if "404" in str(exc) or "NOT_FOUND" in str(exc).upper():
-                time.sleep(poll_interval)
+                time.sleep(sleep_s)
                 continue
             raise
         state = str(last_rt.get("state") or "").upper()
@@ -60,7 +63,7 @@ def wait_for_runtime_ready(
             return last_rt
         if any(bad in state for bad in ("ERROR", "FAIL", "DELET", "TERMINAT", "STOP")):
             raise ColabMcpError(f"Colab Runtime 状态异常: {state}", status_code=502, detail=last_rt)
-        time.sleep(poll_interval)
+        time.sleep(sleep_s)
     raise ColabMcpError(f"等待 Colab Runtime {rt} 就绪超时", status_code=504, detail=last_rt)
 
 
@@ -79,6 +82,9 @@ def bootstrap_agent_via_mcp(
 
     if tunnel_provider == "ngrok":
         tunnel_code = (
+            "if importlib.util.find_spec('pyngrok') is None:\n"
+            "    _uv = shutil.which('uv')\n"
+            "    subprocess.run(([_uv, 'pip', 'install', '--system', '-q', 'pyngrok'] if _uv else [sys.executable, '-m', 'pip', 'install', '-q', 'pyngrok']), check=False)\n"
             "from pyngrok import ngrok\n"
             f"if {ngrok_token!r}:\n"
             f"    ngrok.set_auth_token({ngrok_token!r})\n"
@@ -86,6 +92,15 @@ def bootstrap_agent_via_mcp(
         )
     else:
         tunnel_code = """
+if not os.path.exists("/usr/local/bin/cloudflared"):
+    subprocess.run(
+        "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared.tmp "
+        "|| wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared.tmp",
+        shell=True,
+    )
+    if os.path.exists("/usr/local/bin/cloudflared.tmp"):
+        os.chmod("/usr/local/bin/cloudflared.tmp", 0o755)
+        os.replace("/usr/local/bin/cloudflared.tmp", "/usr/local/bin/cloudflared")
 public_url = ""
 last_tunnel_err = ""
 for _cf_try in range(6):
@@ -122,7 +137,7 @@ for _cf_try in range(6):
                 pass
             retry_429 = True
             break
-        time.sleep(0.4)
+        time.sleep(0.15)
     if public_url:
         break
     if not retry_429:
@@ -130,28 +145,21 @@ for _cf_try in range(6):
             t_proc.terminate()
         except Exception:
             pass
-    time.sleep(min(10, 2 + _cf_try * 2))
+    time.sleep(min(8, 1.5 + _cf_try * 1.5))
 """
 
     boot_code = f"""
-import base64, gzip, json, os, re, shutil, subprocess, sys, time
+import base64, gzip, importlib.util, json, os, re, shutil, socket, subprocess, sys, time
 from pathlib import Path
 
 os.makedirs("/content", exist_ok=True)
 if os.path.ismount("/content/drive"):
     os.makedirs({drive_root!r}, exist_ok=True)
 
-subprocess.run("apt-get update -qq && apt-get install -y -qq aria2 zstd > /dev/null 2>&1 || true", shell=True)
-subprocess.run("pip install -q huggingface_hub hf_transfer pyngrok || true", shell=True)
-if not os.path.exists("/usr/local/bin/cloudflared"):
-    subprocess.run("wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared", shell=True)
-
+# Write & start colab_agent immediately (zero apt/pip blocking on cold boot!)
 Path("/content/colab_agent.py").write_bytes(gzip.decompress(base64.b64decode({agent_b64!r})))
 
-subprocess.run("pkill -f '/content/colab_agent.py' || true", shell=True)
-subprocess.run("pkill -f 'cloudflared tunnel --url http://127.0.0.1:18765' || true", shell=True)
-subprocess.run("pkill -f '127.0.0.1:18765.*localhost.run' || true", shell=True)
-time.sleep(0.4)
+subprocess.run("pkill -f '/content/colab_agent.py' 2>/dev/null || true; pkill -f 'cloudflared tunnel --url http://127.0.0.1:18765' 2>/dev/null || true", shell=True)
 
 log_f = open("/tmp/colabstudio_agent.log", "w", encoding="utf-8")
 agent_env = dict(os.environ)
@@ -169,7 +177,34 @@ subprocess.Popen(
     env=agent_env,
     stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True
 )
-time.sleep(1.5)
+
+# Install optional accelerators (aria2, zstd, hf_transfer) asynchronously in background so Agent + tunnel come up in seconds!
+_bg_cmds = []
+_need_apt = [p for p, b in (("aria2", "aria2c"), ("zstd", "zstd")) if not shutil.which(b)]
+if _need_apt:
+    _bg_cmds.append(f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {{' '.join(_need_apt)}}")
+_need_py = [p for p in ("huggingface_hub", "hf_transfer") if importlib.util.find_spec(p) is None]
+if _need_py:
+    _uv = shutil.which("uv")
+    if _uv:
+        _bg_cmds.append(f"{{_uv}} pip install --system -q {{' '.join(_need_py)}}")
+    else:
+        _bg_cmds.append(f"{{sys.executable}} -m pip install -q {{' '.join(_need_py)}}")
+if _bg_cmds:
+    _bg_log = open("/tmp/colabstudio_tools_install.log", "w", encoding="utf-8")
+    subprocess.Popen(
+        ["bash", "-c", " ; ".join(_bg_cmds)],
+        stdout=_bg_log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True
+    )
+
+# Wait for local agent port readiness (typically <150ms instead of blind 1.5s sleep)
+_wait_end = time.time() + 5.0
+while time.time() < _wait_end:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+        if _s.connect_ex(("127.0.0.1", 18765)) == 0:
+            break
+    time.sleep(0.05)
+
 {tunnel_code}
 if not public_url:
     raise RuntimeError("建立 Agent 隧道超时（可在设置中填写 ngrok token）：" + (last_tunnel_err or "no tunnel url"))

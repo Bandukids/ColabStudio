@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import sys
 from typing import Any
 from urllib.parse import quote
+import weakref
+
 import httpx
 
 from .. import config
@@ -12,6 +16,34 @@ if str(config.PROJECT_ROOT) not in sys.path:
 
 from colab_mcp.colab_mcp_proxy import resolve_httpx_proxy
 
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_HAS_H2 = importlib.util.find_spec("h2") is not None
+_LOOP_POOLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str | None, httpx.AsyncClient]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_pooled_async_client(proxy_url: str | None) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    per_loop = _LOOP_POOLS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _LOOP_POOLS[loop] = per_loop
+    client = per_loop.get(proxy_url)
+    if client is None or client.is_closed:
+        client = _ORIG_ASYNC_CLIENT(
+            proxy=proxy_url,
+            http2=_HAS_H2,
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=60.0,
+            ),
+            follow_redirects=True,
+        )
+        per_loop[proxy_url] = client
+    return client
+
 
 class AgentClientError(RuntimeError):
     def __init__(self, message: str, status_code: int = 502) -> None:
@@ -20,7 +52,7 @@ class AgentClientError(RuntimeError):
 
 
 class AgentClient:
-    """与远端 ColabStudio Agent 通信的异步 HTTP 客户端。"""
+    """与远端 ColabStudio Agent 通信的异步 HTTP 客户端（支持跨请求 Keep-Alive / HTTP/2 连接池）。"""
 
     def __init__(self, base_url: str, token: str, timeout: float = 15.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -28,7 +60,10 @@ class AgentClient:
         self.timeout = timeout
 
     def _headers(self) -> dict[str, str]:
-        return {"X-Agent-Token": self.token}
+        return {
+            "X-Agent-Token": self.token,
+            "Accept-Encoding": "gzip, deflate",
+        }
 
     async def request(self, method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
         if not self.base_url:
@@ -36,30 +71,38 @@ class AgentClient:
         url = f"{self.base_url}{path}"
         is_idempotent = method.upper() in ("GET", "HEAD", "OPTIONS")
         max_attempts = 3 if is_idempotent else 1
-        last_exc: Exception | None = None
+        req_timeout = timeout or self.timeout
+        proxy_url = resolve_httpx_proxy(url)
+        use_pool = httpx.AsyncClient is _ORIG_ASYNC_CLIENT
         resp: httpx.Response | None = None
         for attempt in range(max_attempts):
             try:
-                async with httpx.AsyncClient(
-                    proxy=resolve_httpx_proxy(url),
-                    timeout=timeout or self.timeout,
-                    follow_redirects=True,
-                ) as client:
-                    resp = await client.request(method, url, headers=self._headers(), json=json_body)
-                last_exc = None
+                if use_pool:
+                    client = _get_pooled_async_client(proxy_url)
+                    resp = await client.request(
+                        method,
+                        url,
+                        headers=self._headers(),
+                        json=json_body,
+                        timeout=req_timeout,
+                    )
+                else:
+                    async with httpx.AsyncClient(
+                        proxy=proxy_url,
+                        timeout=req_timeout,
+                        follow_redirects=True,
+                    ) as client:
+                        resp = await client.request(method, url, headers=self._headers(), json=json_body)
                 break
             except httpx.TimeoutException as exc:
-                last_exc = exc
                 if attempt + 1 >= max_attempts:
                     detail = str(exc) or type(exc).__name__
                     raise AgentClientError(f"连接远端 Agent 超时 ({self.base_url}): {detail}", status_code=504) from exc
             except httpx.RequestError as exc:
-                last_exc = exc
                 if attempt + 1 >= max_attempts:
                     detail = str(exc) or type(exc).__name__
                     raise AgentClientError(f"无法连接远端 Agent ({self.base_url})，请确认 Colab 隧道仍在运行: {detail}", status_code=502) from exc
-            import asyncio
-            await asyncio.sleep(0.35 * (attempt + 1))
+            await asyncio.sleep(0.25 * (attempt + 1))
         assert resp is not None
 
         if resp.status_code == 401:

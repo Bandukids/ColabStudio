@@ -380,7 +380,8 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify(instance_id ? { instance_id } : {}),
     }),
-  cacheOverview: () => req<DriveCacheOverview>("/api/runner/cache/overview"),
+  cacheOverview: (refresh = false) =>
+    req<DriveCacheOverview>(`/api/runner/cache/overview${refresh ? "?refresh=1" : ""}`),
   saveSnapshot: (instance_id?: string) =>
     req<Record<string, unknown>>("/api/runner/cache/snapshot/save", {
       method: "POST",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import json
 from pathlib import Path
@@ -71,6 +72,9 @@ def normalize_session_name(runtime_name: str, session_id: str) -> str:
   return f"{rt}/sessions/{sid}"
 
 
+_HAS_H2 = importlib.util.find_spec("h2") is not None
+
+
 class ColabMcpClient:
   """Thread-safe Streamable HTTP JSON-RPC client for Google Colab MCP."""
 
@@ -87,6 +91,7 @@ class ColabMcpClient:
     )
     self._client = httpx.Client(
         proxy=resolve_httpx_proxy(mcp_url),
+        http2=_HAS_H2,
         timeout=httpx.Timeout(connect=20.0, read=300.0, write=30.0, pool=20.0),
     )
     self._session_lock = threading.Lock()

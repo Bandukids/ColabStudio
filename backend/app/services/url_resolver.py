@@ -33,26 +33,53 @@ def _human_size(num_bytes: int | float | None) -> str:
 
 
 def infer_model_type(filename: str, path_hint: str = "", civitai_type: str = "") -> str:
+    norm_path = f"/{path_hint.replace(chr(92), '/').strip('/')}/".lower()
     text = f"{path_hint} {filename}".lower()
     ct = civitai_type.lower()
 
     if filename.lower().endswith(".gguf") or path_hint.lower().endswith(".gguf"):
         return "gguf"
+    # Trust explicit official ComfyUI folder names inside repo paths (e.g. Comfy-Org repos)
+    for folder in (
+        "latent_upscale_models",
+        "model_patches",
+        "audio_encoders",
+        "diffusion_models",
+        "text_encoders",
+        "upscale_models",
+        "clip_vision",
+        "checkpoints",
+        "controlnet",
+        "embeddings",
+        "loras",
+        "unet",
+        "vae",
+        "sams",
+        "clip",
+    ):
+        if f"/{folder}/" in norm_path:
+            return folder
     if ct == "lora" or ct == "locon" or "lora" in text or "lycoris" in text:
         return "loras"
-    if ct == "vae" or "/vae/" in text or re.search(r"(^|[_\-./])(vae|ae)\b", text):
+    if ct == "vae" or "/vae/" in text or re.search(r"(^|[_\-./])(vae|ae|dav)\b", text):
         return "vae"
+    if "model_patch" in text or "duration-head" in text:
+        return "model_patches"
+    if "latent-spatial-upscaler" in text or "latent-temporal-upscaler" in text:
+        return "latent_upscale_models"
+    if "audio_encoder" in text or "sheetsage" in text:
+        return "audio_encoders"
     if ct == "controlnet" or "controlnet" in text or "control_" in text:
         return "controlnet"
     if "upscale" in text or "ultrasharp" in text or "esrgan" in text or "4x-" in text or "4x_" in text:
         return "upscale_models"
-    if "clip_vision" in text or "sigclip" in text:
+    if "clip_vision" in text or "sigclip" in text or "dino_v3" in text:
         return "clip_vision"
     if ct == "textualinversion" or "embedding" in text:
         return "embeddings"
     if "text_encoder" in text or "t5xxl" in text or "umt5" in text or "clip_l" in text or "clip_g" in text:
         return "text_encoders"
-    if "diffusion_model" in text or "flux" in text or "wan2" in text or "hunyuan" in text or "qwen_image" in text:
+    if any(k in text for k in ("diffusion_model", "flux", "wan2", "hunyuan", "qwen_image", "minimax_h3", "minimax_music3", "krea2", "z_image", "pixal3d", "ltx-2")):
         return "diffusion_models"
     if "/unet/" in text or "_unet" in text:
         return "unet"

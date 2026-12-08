@@ -1,40 +1,120 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Iterator
 
 from .config import DB_PATH, DEFAULT_SETTINGS
+
+_thread_local = threading.local()
+_ensured_dirs: set[str] = set()
+_ensured_dirs_lock = threading.Lock()
+_all_conns_lock = threading.Lock()
+_max_cached_paths_per_thread = 4
 
 
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _ensure_parent_dir(target: Path) -> None:
+    parent = str(target.parent)
+    if parent in _ensured_dirs:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with _ensured_dirs_lock:
+        if len(_ensured_dirs) > 64:
+            _ensured_dirs.clear()
+        _ensured_dirs.add(parent)
+
+
 def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     target = db_path or DB_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_parent_dir(target)
     conn = sqlite3.connect(str(target), timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -16384;")
     return conn
+
+
+def _get_pooled_conn(target: Path) -> sqlite3.Connection:
+    key = os.path.abspath(str(target))
+    pool: dict[str, sqlite3.Connection] | None = getattr(_thread_local, "conns", None)
+    if pool is None:
+        pool = {}
+        _thread_local.conns = pool
+    conn = pool.get(key)
+    if conn is not None:
+        try:
+            # Verify the connection is still open and not pointing to a unlinked file
+            if target.exists():
+                return conn
+        except OSError:
+            pass
+        pool.pop(key, None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if len(pool) >= _max_cached_paths_per_thread:
+        old_key = next(iter(pool))
+        old_conn = pool.pop(old_key)
+        try:
+            old_conn.close()
+        except Exception:
+            pass
+    conn = _connect(target)
+    pool[key] = conn
+    return conn
+
+
+def close_thread_conns() -> None:
+    pool: dict[str, sqlite3.Connection] | None = getattr(_thread_local, "conns", None)
+    if not pool:
+        return
+    for conn in list(pool.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    pool.clear()
 
 
 @contextmanager
 def get_conn(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    conn = _connect(db_path)
+    target = db_path or DB_PATH
+    conn = _get_pooled_conn(target)
+    depth_map: dict[int, int] | None = getattr(_thread_local, "depths", None)
+    if depth_map is None:
+        depth_map = {}
+        _thread_local.depths = depth_map
+    cid = id(conn)
+    depth = depth_map.get(cid, 0)
+    depth_map[cid] = depth + 1
     try:
         yield conn
-        conn.commit()
+        if depth == 0 and conn.in_transaction:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if depth == 0 and conn.in_transaction:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         raise
     finally:
-        conn.close()
+        if depth == 0:
+            depth_map.pop(cid, None)
+        else:
+            depth_map[cid] = depth
 
 
 def init_db(db_path: Path | None = None) -> None:

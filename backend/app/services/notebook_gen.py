@@ -90,7 +90,8 @@ def generate_notebook_bundle(
         ngrok_expr = "_read_colab_secret('NGROK_TOKEN')"
 
     cell2_code = f"""# @title 1. 挂载存储、安装高速下载器与隧道工具
-import os, subprocess
+import importlib.util, os, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 
 def _read_colab_secret(name: str) -> str:
     try:
@@ -104,14 +105,30 @@ os.environ["HF_TOKEN"] = {hf_expr}
 os.environ["CIVITAI_API_KEY"] = {civitai_expr}
 os.environ["NGROK_TOKEN"] = {ngrok_expr}
 
-subprocess.run("apt-get update -qq && apt-get install -y -qq aria2 > /dev/null 2>&1", shell=True)
-subprocess.run("pip install -q huggingface_hub hf_transfer pyngrok", shell=True)
-if not os.path.exists("/usr/local/bin/cloudflared"):
-    subprocess.run(
-        "wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
-        shell=True,
-    )
-print("✅ 工具链就绪: aria2c + hf_transfer + cloudflared")
+def _install_apt():
+    missing = [p for p, b in (("aria2", "aria2c"), ("zstd", "zstd")) if not shutil.which(b)]
+    if missing:
+        subprocess.run(f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {{' '.join(missing)}} > /dev/null 2>&1", shell=True)
+
+def _install_py():
+    pkgs = [p for p in ("huggingface_hub", "hf_transfer") if importlib.util.find_spec(p) is None]
+    if {tunnel_provider!r} == "ngrok" and importlib.util.find_spec("pyngrok") is None:
+        pkgs.append("pyngrok")
+    if pkgs:
+        uv = shutil.which("uv")
+        cmd = [uv, "pip", "install", "--system", "-q", *pkgs] if uv else [sys.executable, "-m", "pip", "install", "-q", *pkgs]
+        subprocess.run(cmd, check=False)
+
+def _install_cf():
+    if not os.path.exists("/usr/local/bin/cloudflared"):
+        subprocess.run(
+            "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
+            shell=True,
+        )
+
+with ThreadPoolExecutor(max_workers=3) as _ex:
+    list(_ex.map(lambda fn: fn(), (_install_apt, _install_py, _install_cf)))
+print("✅ 工具链并行就绪: aria2c + zstd + hf_transfer + cloudflared")
 """
 
     # Cell 3: Extract colab_agent.py, launch agent + tunnel, print COLABSTUDIO://

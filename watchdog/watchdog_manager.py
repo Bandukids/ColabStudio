@@ -67,6 +67,7 @@ class WatchdogManager:
     self._lock = threading.Lock()
     self._proc: subprocess.Popen[str] | None = None
     self._meta: dict[str, Any] = {}
+    self._log_summary_cache: tuple[int, int, str | None] | None = None
 
   def _read_pid_file(self) -> int | None:
     if not self.pid_path.exists():
@@ -90,13 +91,25 @@ class WatchdogManager:
       return []
 
   def _latest_log_summary(self) -> str | None:
-    lines = self._read_tail_chunk(16384)
-    if not lines:
+    try:
+      st = self.log_path.stat()
+    except OSError:
+      self._log_summary_cache = None
       return None
-    for line in reversed(lines[-20:]):
-      if any(tag in line for tag in ("IDLE (", "ACTIVE (", "UNREACHABLE (", "Idle threshold")):
-        return line
-    return lines[-1] if lines else None
+    cached = self._log_summary_cache
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+      return cached[2]
+    lines = self._read_tail_chunk(16384)
+    summary: str | None = None
+    if lines:
+      for line in reversed(lines[-20:]):
+        if any(tag in line for tag in ("IDLE (", "ACTIVE (", "UNREACHABLE (", "Idle threshold")):
+          summary = line
+          break
+      if summary is None:
+        summary = lines[-1]
+    self._log_summary_cache = (st.st_mtime_ns, st.st_size, summary)
+    return summary
 
   def _looks_like_watchdog_process(self, pid: int) -> bool:
     """Verify PID actually belongs to a ColabStudio/Python watchdog before killing."""
