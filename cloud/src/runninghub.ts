@@ -27,33 +27,41 @@ async function api(env: Env, channel: string, path: string, body: unknown): Prom
       : path.startsWith("/openapi/v2/price-preview/")
         ? "报价"
         : "";
-  // Two read-only checks plus one submission must fit the one-minute dispatch step.
-  const signal = AbortSignal.timeout(stage ? 18000 : 12000);
-  try {
-    const r = await fetch(origin + path, {
-      method: "POST",
-      redirect: "manual",
-      signal,
-      headers: {
-        Authorization: "Bearer " + key,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    if (!r.ok) {
-      if (stage) throw new RunningHubCheckError(`RunningHub ${stage}查询失败（HTTP ${r.status}）`);
-      throw new Error("provider_error");
+  // Retry only the two read-only endpoints. Never replay a generation POST.
+  // Two 18s checks plus one 12s submission fit the one-minute dispatch step.
+  const timeouts = stage ? [8000, 10000] : [12000];
+  for (const [i, timeout] of timeouts.entries()) {
+    const retry = i + 1 < timeouts.length;
+    const signal = AbortSignal.timeout(timeout);
+    try {
+      const r = await fetch(origin + path, {
+        method: "POST",
+        redirect: "manual",
+        signal,
+        headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (retry && [502, 503, 504, 522, 524].includes(r.status)) {
+        await r.body?.cancel();
+        continue;
+      }
+      if (!r.ok) {
+        if (stage) throw new RunningHubCheckError(`RunningHub ${stage}查询失败（HTTP ${r.status}）`);
+        throw new Error("provider_error");
+      }
+      return await r.json<Reply>();
+    } catch (error) {
+      if (!stage || error instanceof RunningHubCheckError) throw error;
+      if (retry && (signal.aborted || error instanceof TypeError)) continue;
+      const detail = signal.aborted
+        ? "超时"
+        : error instanceof SyntaxError
+          ? "响应格式异常"
+          : "连接失败";
+      throw new RunningHubCheckError(`RunningHub ${stage}查询${detail}`);
     }
-    return await r.json<Reply>();
-  } catch (error) {
-    if (!stage || error instanceof RunningHubCheckError) throw error;
-    const detail = signal.aborted
-      ? "超时"
-      : error instanceof SyntaxError
-        ? "响应格式异常"
-        : "连接失败";
-    throw new RunningHubCheckError(`RunningHub ${stage}查询${detail}`);
   }
+  throw new Error("provider_error");
 }
 
 async function preflight(env: Env, channel: string, payload: unknown) {

@@ -32,6 +32,7 @@ const bridgeKey = randomBytes(32).toString("hex");
 const paidCalls = [];
 let price = 0.08;
 let unavailablePath = "";
+let upstreamErrors = [];
 const refinements = [];
 let mf, db;
 
@@ -55,7 +56,8 @@ async function runpod(request) {
   if (origin === "https://www.runninghub.cn") {
     assert.equal(request.headers.get("Authorization"), "Bearer private-rh-key");
     const payload = await request.json();
-    if (pathname === unavailablePath) return new Response("private-rh-key", { status: 503 });
+    if (pathname === unavailablePath && upstreamErrors.length)
+      return new Response("private-rh-key", { status: upstreamErrors.shift() });
     if (pathname === "/uc/openapi/accountStatus")
       return Response.json({ data: { remainMoney: "3.85" } });
     if (pathname === "/openapi/v2/price-preview/seedream-v5.5/text-to-image")
@@ -663,8 +665,10 @@ test("RunningHub checks distinguish account and price outages without echoing pr
       ["/openapi/v2/price-preview/seedream-v5.5/text-to-image", "报价"],
     ]) {
       unavailablePath = path;
+      upstreamErrors = [503, 503, 503];
       const res = await adminPost("compute/check/RUNNINGHUB_CN_KEY", {});
       assert.equal(res.status, 502);
+      assert.deepEqual(upstreamErrors, [503]);
       assert.deepEqual(await res.json(), {
         error: `RunningHub ${stage}查询失败（HTTP 503）`,
       });
@@ -672,6 +676,27 @@ test("RunningHub checks distinguish account and price outages without echoing pr
     assert.equal(paidCalls.length, previous);
   } finally {
     unavailablePath = "";
+    upstreamErrors = [];
+  }
+});
+
+test("transient read failures recover once, denied and throttled requests are never retried", async () => {
+  const previous = paidCalls.length;
+  try {
+    unavailablePath = "/uc/openapi/accountStatus";
+    upstreamErrors = [504];
+    const check = () => adminPost("compute/check/RUNNINGHUB_CN_KEY", {});
+    assert.equal((await (await check()).json()).currency, "CNY");
+    assert.deepEqual(upstreamErrors, []);
+    for (const code of [401, 403, 429]) {
+      upstreamErrors = [code, 503];
+      assert.equal((await check()).status, 502);
+      assert.deepEqual(upstreamErrors, [503]);
+    }
+    assert.equal(paidCalls.length, previous);
+  } finally {
+    unavailablePath = "";
+    upstreamErrors = [];
   }
 });
 
