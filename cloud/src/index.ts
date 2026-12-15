@@ -28,7 +28,9 @@ api.use("/v1/*", async (c, next) => {
   await next();
 });
 
-routes.get("/workflows", async (c) => c.json({ object: "list", data: await catalog(c.env) }));
+routes.get("/workflows", async (c) =>
+  c.json({ object: "list", data: await catalog(c.env, false, c.get("appId")) }),
+);
 
 routes.post(
   "/workflows/:slug/run",

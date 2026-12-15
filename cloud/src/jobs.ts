@@ -1,7 +1,7 @@
 import { configured, digest, now, type Env, type Job } from "./model";
 import { InvalidInput, parseRequest } from "./input";
 import { activeRelease, missing } from "./registry";
-import { bridgeConfigured, policy } from "./compute";
+import { canRoute, policy } from "./compute";
 
 export async function reserve(env: Env, appId: string, key: string, slug: string, body: unknown) {
   const ts = now();
@@ -35,16 +35,20 @@ export async function reserve(env: Env, appId: string, key: string, slug: string
     return { job: existing, created: false };
   }
   if (!live.enabled) return { error: "工作流已下线", status: 404 } as const;
-  const routing =
-    slug === "z-image-turbo" && live.version === 1 && bridgeConfigured(env) ? await policy(env) : null;
-  if ((!configured(env) && !routing?.enabled) || missing(env, live.definition).length)
+  const routing = slug === "z-image-turbo" && live.version === 1 ? await policy(env) : null;
+  if (routing?.enabled === 2 && !["*", appId].includes(routing.audience))
+    return { error: "应用未获直连计费授权", status: 403 } as const;
+  if (
+    (routing?.enabled ? !canRoute(env, routing) : !configured(env)) ||
+    missing(env, live.definition).length
+  )
     return { error: "provider_not_configured", status: 503 } as const;
   const id = "job-" + crypto.randomUUID();
   const hash = await signature(live.version);
   const params = {
     ...input,
     version: live.version,
-    ...(routing?.enabled ? { hybrid: routing.revision } : {}),
+    ...(routing?.enabled ? { hybrid: routing.revision, direct: routing.enabled === 2 } : {}),
     seed: input.seed === -1 ? crypto.getRandomValues(new Uint32Array(1))[0] : input.seed,
   };
 

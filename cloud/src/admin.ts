@@ -6,7 +6,9 @@ import { catalog, history, missing, pinnedRelease } from "./registry";
 import { inspect, validSlug } from "../shared/definition";
 import { dispatch } from "./jobs";
 import { endpointHealth } from "./runpod";
-import { overview, setPolicy } from "./compute";
+import { overview, setPolicy, secret, rhKey } from "./compute";
+import { deepseekStatus, refine } from "./deepseek";
+import { runninghubStatus } from "./runninghub";
 
 export const admin = new Hono<{ Bindings: Env; Variables: { appId: string } }>();
 admin.use(
@@ -43,6 +45,30 @@ admin.onError((err, c) =>
     : c.json({ error: "管理操作失败，请检查数据库迁移和绑定" }, 503),
 );
 
+admin.post("/compute/check/:slot", async (c) => {
+  const slot = c.req.param("slot");
+  if ((slot !== "DEEPSEEK_API_KEY" && !rhKey.test(slot)) || !secret(c.env, slot))
+    return c.json({ error: "密钥未配置或不支持验证" }, 422);
+  try {
+    const check =
+      slot === "DEEPSEEK_API_KEY" ? await deepseekStatus(c.env) : await runninghubStatus(c.env, slot);
+    return c.json(check);
+  } catch {
+    return c.json({ error: "暂时无法核实账户或报价，请检查站点和权限。" }, 502);
+  }
+});
+admin.post("/prompts/refine", async (c) => {
+  if (!c.env.DEEPSEEK_API_KEY?.trim()) return c.json({ error: "请先配置 DeepSeek 密钥" }, 503);
+  const body = await c.req.json();
+  const prompt = body?.prompt;
+  if (body?.consent !== true || typeof prompt !== "string" || !prompt.trim() || prompt.length > 2000)
+    return c.json({ error: "请输入 1 至 2000 字符并确认发送至 DeepSeek" }, 422);
+  try {
+    return c.json(await refine(c.env, prompt.trim()));
+  } catch {
+    return c.json({ error: "未获得完整润色结果，原文已保留。请求可能已经计费，系统未重试。" }, 502);
+  }
+});
 admin.post("/compute", async (c) => {
   const error = await setPolicy(c.env, await c.req.json());
   return error ? c.json({ error }, 422) : c.json({ ok: true });

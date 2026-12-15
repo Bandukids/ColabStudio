@@ -52,8 +52,9 @@ export async function generate(env: Env, event: WorkflowEvent<{ jobId: string }>
         const active = await env.DB.prepare("SELECT 1 FROM apps WHERE id=? AND enabled=1")
           .bind(job.app_id)
           .first();
-        const hybrid = !!JSON.parse(job.params).hybrid;
-        if (!active || !(hybrid ? bridgeConfigured(env) : configured(env))) return null;
+        const params = JSON.parse(job.params);
+        const hybrid = !!params.hybrid;
+        if (!active || !(hybrid ? params.direct || bridgeConfigured(env) : configured(env))) return null;
         const remote = hybrid ? await hybridSubmit(env, job) : await submit(env, job);
         if (remote) {
           const provider = remote.startsWith("bridge:") ? "colab" : hybrid ? "runninghub" : "runpod";
@@ -66,7 +67,7 @@ export async function generate(env: Env, event: WorkflowEvent<{ jobId: string }>
           if (provider === "colab") {
             await env.DB.prepare(
               `UPDATE jobs SET state='failed',error_code='hybrid_disabled',params=json_remove(params,'$.prompt')
-              WHERE id=? AND provider_id='bridge:waiting' AND EXISTS(SELECT 1 FROM compute WHERE enabled=0)`,
+              WHERE id=? AND provider_id='bridge:waiting' AND EXISTS(SELECT 1 FROM compute WHERE enabled<>1)`,
             )
               .bind(id)
               .run();

@@ -104,11 +104,19 @@ npm run admin
 | `npm run accounts -- put RUNNINGHUB_CN_KEY` | 仅将指定的本机密钥通过标准输入写入生产 Worker Secret。重复写入会轮换，先停用付费接力并等待在途任务结束 |
 | `npm run accounts -- bridge` | 创建或轮换独立的 `BRIDGE_TOKEN`，仅显示一次。妥善保存到连接程序所在服务器 |
 
-可用变量名为 `RUNNINGHUB_CN_KEY`、`RUNNINGHUB_AI_KEY`、`LIBTV_ACCESS_KEY`、`XYQ_ACCESS_KEY`，支持 `_2` 等后缀。管理页显示「仅本机」「已配置」「已选用」。要删除密钥，先关闭对应渠道，再在 Worker 的 Secrets 设置中删除。不要将密钥粘贴到预演、Git、命令参数或聊天中。
+图像渠道可用变量名为 `RUNNINGHUB_CN_KEY`、`RUNNINGHUB_AI_KEY`、`LIBTV_ACCESS_KEY`、`XYQ_ACCESS_KEY`，支持 `_2` 等后缀。DeepSeek 官方密钥使用 `DEEPSEEK_API_KEY`。管理页显示「仅本机」「已配置」「已选用」。要删除密钥，先关闭对应渠道，再在 Worker 的 Secrets 设置中删除。不要将密钥粘贴到预演、Git、命令参数或聊天中。
 
 导入的账号是一份快照，不共享额度或账本。AIVideo 的网页接力、MCP 登录和 CLI 授权不能充当模型 API Key。LibTV 和小云雀可以登记密钥，本版本仅实现 RunningHub 国内或海外的自动接单。请单独确认平台 API 权限和费用。
 
-### 3.2 自动开关与接力
+### 3.2 RunningHub 直连和 DeepSeek 提示词助手
+
+配置密钥本身不会启用付费出图。在「算力与账号 → 平台密钥」点击「查报价」，使用固定示例查询 1024 × 1024 的 Seedream 5.5 预估价格，国内站和海外站分别校验。该操作不会提交图像生成任务。DeepSeek 的「验证账户」只查询可用余额状态。
+
+无需运行 Colab 时，先在「应用与密钥」创建网站专用应用，再选择「算力与账号 → 主算力 → RunningHub 直连」。选定一个站点和允许计费的应用，填写每日单数、单次预估上限和预留余额，确认允许付费换模型并保存。只处理 `z-image-turbo` v1 入口，实际模型为 Seedream 5.5。直连不会唤醒 Colab，报价、余额或在途任务检查不通过时不下单。平台账单以实际结算为准。若切换到按需唤醒模式，按下一节配置连接程序。
+
+管理员可以在「算力与账号」单独使用提示词助手，也能在工作流试运行时点「用 DeepSeek 润色」。每次明确确认后才把当前文本发给 [DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/)，使用 `deepseek-flash`，按用量计费。可复制建议、采用建议或保留原文。润色不会提交图片生成请求，也不会自动重试。网站的应用密钥不能调用该管理接口，普通出图不会调用 DeepSeek。
+
+### 3.3 自动开关与接力
 
 **适用边界**　[Google Colab 使用限制](https://research.google.com/colaboratory/faq.html#limitations-and-restrictions) 禁止托管运行时提供与 Colab 交互式计算无关的网络服务，免费运行时另有限制。请仅在获准的使用场景启用连接程序。长期对外生产服务请使用支持这一用途的服务器或 RunPod。个人电脑关机后，Cloudflare 仍能接收任务。若需要唤醒功能，网关和连接程序须在另一台常开的可信机器上运行，Google 授权须保持有效。
 
@@ -122,7 +130,7 @@ npm run admin
 
 RunningHub 结果仅接收不超过 8 MiB 的 PNG。默认允许官方示例对象存储域名 `rh-images-1252422369.cos.ap-beijing.myqcloud.com`。若真实结果使用其他域名，核对来源后将确切主机名加入生产配置 `vars.RH_OUTPUT_HOSTS`，多个用逗号隔开。拒绝重定向，也不会向下载主机发送密钥。请先用一单验证地址与账单。
 
-### 3.3 准备 RunPod 算力
+### 3.4 准备 RunPod 算力
 
 使用 [RunPod Queue-based Serverless](https://docs.runpod.io/tutorials/serverless/comfyui)。通用预置端点可能缺少 Z-Image 的模型。这里提供了 [Dockerfile](runpod/Dockerfile)，基于 [worker-comfyui 5.11.0](https://github.com/runpod-workers/worker-comfyui/releases/tag/5.11.0)，会在构建时下载约 12 GB 的模型权重并校验 SHA-256。构建需要额外的磁盘空间和网络流量。
 

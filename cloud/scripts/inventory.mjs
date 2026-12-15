@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 export const supported =
-  /^(?:RUNNINGHUB_(?:CN|AI)_KEY|LIBTV_ACCESS_KEY|XYQ_ACCESS_KEY)(?:_[A-Z0-9_]{1,24})?$/;
+  /^(?:DEEPSEEK_API_KEY|(?:RUNNINGHUB_(?:CN|AI)_KEY|LIBTV_ACCESS_KEY|XYQ_ACCESS_KEY)(?:_[A-Z0-9_]{1,24})?)$/;
 
 export async function inventory() {
   const dir =

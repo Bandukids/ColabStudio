@@ -40,8 +40,8 @@ bridge.post("/sync", bodyLimit({ maxSize: 1024 }), async (c) => {
   let job = await env.DB.prepare(
     "SELECT * FROM jobs WHERE provider_id='bridge:claimed' AND state='running' LIMIT 1",
   ).first<Job>();
-  if (!job && !p.enabled) return c.json({ wake: false, job: null });
-  if (!job && p.enabled && v.state === "READY" && v.watchdog) {
+  if (!job && p.enabled !== 1) return c.json({ wake: false, job: null });
+  if (!job && p.enabled === 1 && v.state === "READY" && v.watchdog) {
     job = await env.DB.prepare(
       `UPDATE jobs SET provider_id='bridge:claimed',updated_at=?
   WHERE id=(SELECT j.id FROM jobs j JOIN apps a ON a.id=j.app_id

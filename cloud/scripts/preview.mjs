@@ -42,6 +42,7 @@ const mf = new Miniflare(
     workflowExports: { [wf.class_name]: { name: wf.name } },
     bindings: {
       ADMIN_TOKEN: token,
+      DEEPSEEK_API_KEY: "offline-demo",
       BRIDGE_TOKEN: bridgeToken,
       FRAMEPOOL_INVENTORY: JSON.stringify(snapshot),
       RUNNINGHUB_CN_KEY_DEMO: "mock",
@@ -51,6 +52,22 @@ const mf = new Miniflare(
     },
     async outboundService(req) {
       const path = new URL(req.url).pathname;
+      if (path === "/user/balance") return Response.json({ is_available: true });
+      if (path === "/chat/completions") {
+        const body = await req.json();
+        return Response.json({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content:
+                  body.messages[1].content.slice(0, 1900) +
+                  "，自然侧光，层次分明，保留主体的细节与质感。",
+              },
+            },
+          ],
+        });
+      }
       if (path === "/uc/openapi/accountStatus") return Response.json({ data: { remainMoney: "10" } });
       if (path.startsWith("/openapi/v2/price-preview/"))
         return Response.json({ currency: "CNY", estimatedPrice: 0.08 });

@@ -30,17 +30,43 @@ async function api(env: Env, channel: string, path: string, body: unknown): Prom
   return r.json<Reply>();
 }
 
+export async function runninghubStatus(env: Env, channel: string) {
+  const wallet = await api(env, channel, "/uc/openapi/accountStatus", { apikey: secret(env, channel) });
+  const balance = wallet.data?.remainMoney;
+  if (wallet.errorCode || balance == null || !Number.isFinite(Number(balance)))
+    throw new Error("account_unavailable");
+  const currency = channel.startsWith("RUNNINGHUB_CN_") ? "CNY" : "USD";
+  const price = await api(env, channel, "/openapi/v2/price-preview/" + route, {
+    prompt: "Blue sky",
+    width: 1024,
+    height: 1024,
+    outputFormat: "png",
+  });
+  const quote = price.estimatedPrice;
+  if (
+    price.errorCode ||
+    price.currency !== currency ||
+    typeof quote !== "number" ||
+    !Number.isFinite(quote) ||
+    quote < 0
+  )
+    throw new Error("quote_unavailable");
+  return { available: Number(balance) >= quote, model: "seedream-5.5", currency, quote };
+}
+
 // Only the preflight stage may decide to wait for Colab. After reserving a
 // paid slot a lost response must never trigger another generation request.
 export async function hybridSubmit(env: Env, job: Job) {
   const params = JSON.parse(job.params);
   const p = await policy(env);
-  const wait = "bridge:waiting";
-  if (!p.enabled) return null;
-  if (available(p)) return wait;
-  await env.DB.prepare("UPDATE compute SET wake_until=? WHERE id=1 AND revision=? AND enabled=1")
-    .bind(now() + 120, p.revision)
-    .run();
+  const direct = params.direct === true;
+  const wait = direct ? null : "bridge:waiting";
+  if (p.enabled !== (direct ? 2 : 1)) return null;
+  if (!direct && available(p)) return wait;
+  if (!direct)
+    await env.DB.prepare("UPDATE compute SET wake_until=? WHERE id=1 AND revision=? AND enabled=1")
+      .bind(now() + 120, p.revision)
+      .run();
   const channel = p.channel;
   if (
     params.hybrid !== p.revision ||
@@ -98,8 +124,8 @@ export async function hybridSubmit(env: Env, job: Job) {
   // quota and pending wallet reservations just before the POST.
   const reserved = await env.DB.prepare(
     `INSERT INTO paid_dispatch(job_id,channel,estimate,currency,created_at)
- SELECT ?,?,?,?,? FROM compute WHERE id=1 AND enabled=1 AND revision=?
- AND NOT (runner='READY' AND watchdog=1 AND seen>=?)
+ SELECT ?,?,?,?,? FROM compute WHERE id=1 AND enabled=? AND revision=?
+ AND (enabled=2 OR NOT (runner='READY' AND watchdog=1 AND seen>=?))
  AND EXISTS(SELECT 1 FROM apps WHERE id=? AND enabled=1)
  AND (SELECT COUNT(*) FROM paid_dispatch WHERE created_at>=?)<daily
  AND NOT EXISTS(SELECT 1 FROM paid_dispatch d JOIN jobs j ON j.id=d.job_id
@@ -111,6 +137,7 @@ export async function hybridSubmit(env: Env, job: Job) {
       estimate,
       currency,
       ts,
+      p.enabled,
       p.revision,
       ts - 75,
       job.app_id,

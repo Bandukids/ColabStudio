@@ -25,6 +25,7 @@ export interface Env {
   };
   GENERATE: Workflow<{ jobId: string }>;
   RUNPOD_API_KEY?: string;
+  DEEPSEEK_API_KEY?: string;
   RUNPOD_ENDPOINT_ID?: string;
   ADMIN_TOKEN?: string;
   BRIDGE_TOKEN?: string;

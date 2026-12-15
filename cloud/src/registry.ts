@@ -1,5 +1,5 @@
 import { builtin } from "./input";
-import { bridgeConfigured, policy } from "./compute";
+import { canRoute, policy } from "./compute";
 import { configured, type Env } from "./model";
 import type { Definition } from "../shared/definition";
 
@@ -39,8 +39,10 @@ export async function pinnedRelease(env: Env, slug: string, version: number) {
   return missing(env, definition).length ? null : definition;
 }
 
-export async function catalog(env: Env, admin = false) {
-  const hybrid = bridgeConfigured(env) && (await policy(env)).enabled;
+export async function catalog(env: Env, admin = false, appId?: string) {
+  const p = await policy(env);
+  const hybrid =
+    canRoute(env, p) && (admin || p.enabled !== 2 || p.audience === "*" || p.audience === appId);
   const { results } = await env.DB.prepare(
     current + (admin ? "" : " WHERE c.enabled=1") + " ORDER BY r.created_at DESC,r.slug",
   ).all<Row>();
@@ -55,7 +57,7 @@ export async function catalog(env: Env, admin = false) {
       category: "文生图",
       runnable:
         !!row.enabled &&
-        !!(configured(env) || (hybrid && row.slug === "z-image-turbo" && row.version === 1)) &&
+        (p.enabled && row.slug === "z-image-turbo" && row.version === 1 ? hybrid : configured(env)) &&
         !unavailable.length,
       defaults: d.defaults,
       override_fields: ["prompt", "width", "height", "steps", "seed"],

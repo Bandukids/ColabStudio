@@ -15,7 +15,7 @@ export type Policy = {
 };
 export const rhKey = /^RUNNINGHUB_(CN|AI)_KEY(?:_[A-Z0-9_]{1,24})?$/;
 export const isSource =
-  /^(?:RUNNINGHUB_(?:CN|AI)_KEY|LIBTV_ACCESS_KEY|XYQ_ACCESS_KEY)(?:_[A-Z0-9_]{1,24})?$/;
+  /^(?:DEEPSEEK_API_KEY|(?:RUNNINGHUB_(?:CN|AI)_KEY|LIBTV_ACCESS_KEY|XYQ_ACCESS_KEY)(?:_[A-Z0-9_]{1,24})?)$/;
 export const bridgeConfigured = (env: Env) =>
   !!env.BRIDGE_TOKEN &&
   env.BRIDGE_TOKEN.length >= 32 &&
@@ -31,6 +31,12 @@ export function policy(env: Env) {
     .first<Policy>()
     .then((v) => v!);
 }
+// 0 = default RunPod, 1 = bridge with optional fallback, 2 = direct RunningHub.
+export function canRoute(env: Env, p: Policy) {
+  return p.enabled === 2
+    ? rhKey.test(p.channel) && !!secret(env, p.channel)
+    : p.enabled === 1 && bridgeConfigured(env);
+}
 export const available = (p: Policy) => p.seen >= now() - 75 && p.runner === "READY" && !!p.watchdog;
 export async function overview(env: Env) {
   const p = await policy(env);
@@ -42,6 +48,7 @@ export async function overview(env: Env) {
     ...new Set([
       "RUNNINGHUB_CN_KEY",
       "RUNNINGHUB_AI_KEY",
+      "DEEPSEEK_API_KEY",
       "LIBTV_ACCESS_KEY",
       "XYQ_ACCESS_KEY",
       ...Object.keys(env).filter((k) => isSource.test(k)),
@@ -88,12 +95,13 @@ export async function overview(env: Env) {
 export async function setPolicy(env: Env, v: Partial<Policy> & { consent?: boolean }) {
   if (
     !v ||
-    ![0, 1].includes(v.enabled!) ||
+    ![0, 1, 2].includes(v.enabled!) ||
     !Number.isSafeInteger(v.revision) ||
     typeof v.channel !== "string"
   )
     return "配置格式错误";
-  if (v.enabled && !bridgeConfigured(env)) return "请先配置独立的 BRIDGE_TOKEN";
+  if (v.enabled === 1 && !bridgeConfigured(env)) return "请先配置独立的 BRIDGE_TOKEN";
+  if (v.enabled === 2 && !v.channel) return "请先选择 RunningHub 站点";
   const paid = v.enabled && !!v.channel;
   if (paid) {
     if (!rhKey.test(v.channel!) || !secret(env, v.channel!) || v.consent !== true)
@@ -132,10 +140,10 @@ export async function setPolicy(env: Env, v: Partial<Policy> & { consent?: boole
       v.revision!,
     )
     .run();
-  if (r.meta.changes && !v.enabled) {
+  if (r.meta.changes && v.enabled !== 1) {
     await env.DB.prepare(
       `UPDATE jobs SET state='failed',error_code='hybrid_disabled',updated_at=?,params=json_remove(params,'$.prompt')
-   WHERE provider_id='bridge:waiting' AND state='running' AND EXISTS(SELECT 1 FROM compute WHERE enabled=0)`,
+   WHERE provider_id='bridge:waiting' AND state='running' AND EXISTS(SELECT 1 FROM compute WHERE enabled<>1)`,
     )
       .bind(now())
       .run();

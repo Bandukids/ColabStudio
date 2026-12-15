@@ -44,19 +44,24 @@ const states: Record<string, string> = {
   offline: "连接离线",
 };
 export const channelName = (key: string) =>
-  key.startsWith("RUNNINGHUB_CN_")
-    ? "RunningHub 国内"
-    : key.startsWith("RUNNINGHUB_AI_")
-      ? "RunningHub 海外"
-      : key.startsWith("LIBTV_")
-        ? "LibTV"
-        : "小云雀";
+  key === "DEEPSEEK_API_KEY"
+    ? "DeepSeek 官方"
+    : key.startsWith("RUNNINGHUB_CN_")
+      ? "RunningHub 国内"
+      : key.startsWith("RUNNINGHUB_AI_")
+        ? "RunningHub 海外"
+        : key.startsWith("LIBTV_")
+          ? "LibTV"
+          : "小云雀";
 export function Compute({
   data: d,
   apps,
   preview,
   busy,
   save,
+  verify,
+  assistant,
+  runpod,
   open,
 }: {
   data: ComputeData;
@@ -64,9 +69,35 @@ export function Compute({
   preview: boolean;
   busy: boolean;
   save: (body: unknown) => void;
+  verify: (
+    slot: string,
+  ) => Promise<{ available: boolean; model: string; currency?: string; quote?: number }>;
+  assistant: import("react").ReactNode;
+  runpod: boolean;
   open: () => void;
 }) {
-  const [enabled, toggle] = useState(!!d.enabled);
+  const [mode, toggle] = useState(d.enabled);
+  const enabled = mode !== 0;
+  const direct = mode === 2;
+  const [checks, setChecks] = useState<Record<string, string>>({});
+  const [checking, setChecking] = useState("");
+  async function check(name: string) {
+    setChecking(name);
+    let text = "";
+    try {
+      const s = await verify(name);
+      text = s.available
+        ? s.quote != null
+          ? `1024 × 1024 预估 ${s.quote} ${s.currency}`
+          : "账户有可用余额"
+        : "账户已连接，余额不足";
+    } catch {
+      text = "未能确认账户或报价";
+    } finally {
+      setChecking("");
+    }
+    setChecks((v) => ({ ...v, [name]: text }));
+  }
   const [key, choose] = useState(d.channel);
   const [consent, allow] = useState(false);
   const ready = d.runner === "READY" && !!d.watchdog;
@@ -88,7 +119,17 @@ export function Compute({
           <div>
             <small>当前接单策略</small>
             <strong>
-              {!d.enabled ? "RunPod" : ready ? "Colab" : d.channel ? "RunningHub" : "等待 Colab"}
+              {!d.enabled
+                ? runpod
+                  ? "RunPod"
+                  : "未配置"
+                : d.enabled === 2
+                  ? "RunningHub"
+                  : ready
+                    ? "Colab"
+                    : d.channel
+                      ? "RunningHub"
+                      : "等待 Colab"}
             </strong>
           </div>
           <ArrowRight />
@@ -110,9 +151,11 @@ export function Compute({
         </div>
         <div className="line">
           <small>
-            {preview
-              ? "模拟开机约 12 秒，空闲 90 秒后自动关机。"
-              : "由连接程序主动同步，超过 75 秒未收到状态即视为离线。"}
+            {d.enabled === 2
+              ? "直连模式下不会唤醒 Colab。"
+              : preview
+                ? "模拟开机约 12 秒，空闲 90 秒后自动关机。"
+                : "由连接程序主动同步，超过 75 秒未收到状态即视为离线。"}
             {d.seen > 0 && "上次同步 " + new Date(d.seen * 1000).toLocaleTimeString("zh-CN")}
           </small>
           <button onClick={open}>
@@ -127,15 +170,17 @@ export function Compute({
           接单规则
         </h2>
         <p>
-          仅适用于内置 Z-Image Turbo v1。就绪后新任务转到 Colab，已提交任务在原平台完成。其他工作流沿用
-          RunPod。
+          仅适用于内置 Z-Image Turbo v1。其他工作流沿用 RunPod。
+          {direct
+            ? "直连使用 Seedream 5.5，不依赖 Colab 连接程序。"
+            : "按需唤醒时，就绪后新任务转到 Colab，已提交任务在原平台完成。"}
         </p>
         <form
           onSubmit={(e) => {
             e.preventDefault();
             const f = new FormData(e.currentTarget);
             save({
-              enabled: Number(enabled),
+              enabled: mode,
               channel: paid ? key : "",
               audience: f.get("audience") || "",
               daily: Number(f.get("daily")),
@@ -149,26 +194,27 @@ export function Compute({
           <label>
             主算力
             <select
-              value={enabled ? "hybrid" : "runpod"}
+              value={mode}
               onChange={(e) => {
-                toggle(e.target.value === "hybrid");
+                toggle(Number(e.target.value));
                 allow(false);
               }}
             >
-              <option value="runpod">沿用 RunPod</option>
-              <option value="hybrid">按需唤醒 Colab</option>
+              <option value="0">{runpod ? "沿用 RunPod" : "暂停接单 · RunPod 未配置"}</option>
+              <option value="1">按需唤醒 Colab</option>
+              <option value="2">RunningHub 直连</option>
             </select>
           </label>
-          {!enabled && !!d.enabled && (
+          {mode !== 1 && d.enabled === 1 && (
             <p className="error">
               关闭接力会停止等待 Colab 的任务。已经提交给平台或被连接程序领取的任务将继续执行。
             </p>
           )}
           {enabled && (
             <>
-              {!d.bridge && <p className="error">请先创建桥接密钥并启动连接程序。</p>}
+              {!direct && !d.bridge && <p className="error">请先创建桥接密钥并启动连接程序。</p>}
               <label>
-                开关机与离线期间
+                {direct ? "计费站点" : "开关机与离线期间"}
                 <select
                   value={key}
                   onChange={(e) => {
@@ -176,7 +222,7 @@ export function Compute({
                     allow(false);
                   }}
                 >
-                  <option value="">仅排队等待</option>
+                  <option value="">{direct ? "请选择站点" : "仅排队等待"}</option>
                   {channels.map((k) => (
                     <option key={k.name} value={k.name}>
                       {channelName(k.name)} · {k.name.endsWith("_DEMO") ? "模拟" : k.name}
@@ -244,7 +290,8 @@ export function Compute({
                     </label>
                   </div>
                   <small>
-                    按平台预估价校验，最终费用以账单为准。报价不可用、余额不足或达到上限时等候 Colab。
+                    按平台预估价校验，最终费用以账单为准。报价不可用、余额不足、已有在途订单或达到上限时
+                    {direct ? "拒绝下单。" : "等候 Colab。"}
                   </small>
                   <label className="ack">
                     <input
@@ -262,7 +309,10 @@ export function Compute({
               )}
             </>
           )}
-          <button className="primary" disabled={busy || (enabled && !d.bridge) || (paid && !consent)}>
+          <button
+            className="primary"
+            disabled={busy || (mode === 1 && !d.bridge) || (direct && !key) || (paid && !consent)}
+          >
             保存策略
           </button>
         </form>
@@ -280,23 +330,39 @@ export function Compute({
                 {channelName(k.name)} {k.name.endsWith("_DEMO") ? "· 模拟" : ""}
               </b>
               <small>{k.name}</small>
+              {checks[k.name] && <small role="status">{checks[k.name]}</small>}
             </div>
-            <span className={"badge " + (k.configured ? "done" : "")}>
-              {k.configured
-                ? d.enabled && d.channel === k.name
-                  ? "已选用"
-                  : "已配置"
-                : inventory.slots.includes(k.name)
-                  ? "仅本机"
-                  : "未配置"}
-            </span>
+            <div className="tools">
+              {k.configured && (k.name === "DEEPSEEK_API_KEY" || k.name.startsWith("RUNNINGHUB_")) && (
+                <button className="small" disabled={!!checking} onClick={() => check(k.name)}>
+                  {checking === k.name
+                    ? "检查中…"
+                    : k.name === "DEEPSEEK_API_KEY"
+                      ? "验证账户"
+                      : "查报价"}
+                </button>
+              )}
+              <span className={"badge " + (k.configured ? "done" : "")}>
+                {k.configured
+                  ? d.enabled && d.channel === k.name
+                    ? "已选用"
+                    : "已配置"
+                  : inventory.slots.includes(k.name)
+                    ? "仅本机"
+                    : "未配置"}
+              </span>
+            </div>
           </div>
         ))}
+        <small>查报价只发送固定示例，无需提交你的提示词。验证账户只查询余额状态。</small>
         <details>
           <summary>添加、轮换或停用密钥</summary>
           <p>
             在 cloud
             目录运行以下命令。将变量名换成对应账号，重复写入即可轮换。请先关闭付费接力并等已提交任务完成。
+          </p>
+          <p>
+            轻量版请先运行 <code>$env:STUDIO_PROFILE = "lite"</code>
           </p>
           <code>npm run accounts -- put RUNNINGHUB_CN_KEY</code>
           <p>
@@ -305,6 +371,7 @@ export function Compute({
           </p>
         </details>
       </section>
+      {assistant}
       <section className="panel spans">
         <div className="line">
           <h2>

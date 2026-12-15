@@ -1,6 +1,25 @@
 * {
   box-sizing: border-box;
 }
+.prompt-editor,
+.refinement {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.prompt-editor .line {
+  gap: 8px;
+}
+.refinement {
+  background: var(--soft);
+  padding: 16px;
+  border-radius: 12px;
+}
+.refinement p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--ink);
+}
 .compute {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);

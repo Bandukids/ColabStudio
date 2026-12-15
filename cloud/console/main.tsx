@@ -25,6 +25,7 @@ import {
   Moon,
   Download,
   ChevronRight,
+  Sparkles,
 } from "lucide-react";
 import { controller, type Listing, type Version } from "../shared/publisher";
 import { inspect, validSlug } from "../shared/definition";
@@ -110,6 +111,7 @@ function CopyButton({ text }: { text: string }) {
   const [status, set] = useState("");
   return (
     <button
+      type="button"
       className="small"
       title="复制"
       onClick={async () => {
@@ -308,6 +310,9 @@ function Dashboard({ token, logout }: { token: string; logout: (message?: string
       </div>
     );
   const { workflows, apps } = data;
+  const hasDeepSeek = data.compute.keys.some((k) => k.name === "DEEPSEEK_API_KEY" && k.configured);
+  const enhance = async (prompt: string) =>
+    (await api.json<{ prompt: string }>("/prompts/refine", { prompt, consent: true })).prompt;
   const state = (s: string) => data.states.find((i) => i.state === s)?.count ?? 0;
   const today = data.daily.find((i) => i.day === data.day);
   const active = state("submitting") + state("running");
@@ -385,6 +390,19 @@ function Dashboard({ token, logout }: { token: string; logout: (message?: string
         {page === 4 && (
           <Compute
             key={data.compute.revision}
+            runpod={data.configured}
+            verify={(slot) => api.json("/compute/check/" + encodeURIComponent(slot), {})}
+            assistant={
+              hasDeepSeek ? (
+                <section className="panel spans">
+                  <h2>
+                    <Sparkles />
+                    DeepSeek 提示词助手
+                  </h2>
+                  <PromptEditor enhance={enhance} />
+                </section>
+              ) : null
+            }
             data={data.compute}
             apps={apps.filter((a) => a.enabled).map((a) => a.id)}
             preview={preview}
@@ -401,10 +419,12 @@ function Dashboard({ token, logout }: { token: string; logout: (message?: string
                 算力与账号
               </h2>
               <small>
-                {data.compute.enabled
-                  ? "Z-Image v1 · Colab 按需唤醒" +
-                    (data.compute.channel ? " · 已允许付费接力" : " · 开机期间排队")
-                  : "按需唤醒、付费接力与 AIVideo 账号管理"}
+                {data.compute.enabled === 2
+                  ? "Z-Image v1 · RunningHub 直连 · Seedream 5.5"
+                  : data.compute.enabled
+                    ? "Z-Image v1 · Colab 按需唤醒" +
+                      (data.compute.channel ? " · 已允许付费接力" : " · 开机期间排队")
+                    : "按需唤醒、付费接力与 AIVideo 账号管理"}
               </small>
             </div>
             <button onClick={() => jump(4)}>
@@ -969,7 +989,16 @@ function Dashboard({ token, logout }: { token: string; logout: (message?: string
           {popup.kind === "run" && wf && (
             <Run
               wf={wf}
-              apps={apps}
+              apps={
+                data.compute.enabled === 2 &&
+                wf.slug === "z-image-turbo" &&
+                wf.version === 1 &&
+                data.compute.audience !== "*"
+                  ? apps.filter((a) => a.id === data.compute.audience)
+                  : apps
+              }
+              enhance={hasDeepSeek ? enhance : undefined}
+              direct={data.compute.enabled === 2 && wf.slug === "z-image-turbo" && wf.version === 1}
               busy={busy}
               run={(id, key, prompt) =>
                 action(async () => {
@@ -1052,32 +1081,138 @@ function Dashboard({ token, logout }: { token: string; logout: (message?: string
     </div>
   );
 }
+type Enhance = (prompt: string) => Promise<string>;
+function PromptEditor({
+  enhance,
+  busy = false,
+  onPending,
+}: {
+  enhance?: Enhance;
+  busy?: boolean;
+  onPending?: (pending: boolean) => void;
+}) {
+  const [prompt, setPrompt] = useState("");
+  const [suggestion, setSuggestion] = useState("");
+  const [error, setError] = useState("");
+  const [pending, pendingSet] = useState(false);
+  const inFlight = useRef(false);
+  async function optimize() {
+    if (!enhance || inFlight.current || !prompt.trim()) return;
+    if (
+      !preview &&
+      !window.confirm("将当前提示词发送给 DeepSeek 官方 Flash 模型润色，按用量计费。继续吗？")
+    )
+      return;
+    inFlight.current = true;
+    pendingSet(true);
+    onPending?.(true);
+    setError("");
+    setSuggestion("");
+    try {
+      setSuggestion(await enhance(prompt.trim()));
+    } catch (e) {
+      setError(
+        e instanceof Error && e.message.includes("润色")
+          ? e.message
+          : "未能确认润色结果，请先核对用量。系统没有自动重试。",
+      );
+    } finally {
+      inFlight.current = false;
+      pendingSet(false);
+      onPending?.(false);
+    }
+  }
+  return (
+    <div className="prompt-editor">
+      <label>
+        提示词
+        <textarea
+          name="prompt"
+          required
+          readOnly={pending || busy}
+          value={prompt}
+          onChange={(e) => {
+            setPrompt(e.target.value);
+            setError("");
+            setSuggestion("");
+          }}
+          maxLength={2000}
+          placeholder="描述想要生成的画面"
+        />
+      </label>
+      {enhance && (
+        <div className="line">
+          <button type="button" disabled={pending || busy || !prompt.trim()} onClick={optimize}>
+            <Sparkles />
+            {pending ? "润色中…" : preview ? "模拟润色" : "用 DeepSeek 润色"}
+          </button>
+          <small>{preview ? "本地模拟，不调用 DeepSeek" : "仅在确认后发送，按用量计费"}</small>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      {suggestion && (
+        <div className="refinement">
+          <b>建议版本</b>
+          <p>{suggestion}</p>
+          <div className="tools">
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => {
+                setPrompt(suggestion);
+                setSuggestion("");
+              }}
+            >
+              采用建议
+            </button>
+            <button type="button" onClick={() => setSuggestion("")}>
+              保留原文
+            </button>
+            <CopyButton text={suggestion} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 function Run({
   wf,
   apps,
+  enhance,
+  direct,
   busy,
   run,
 }: {
   wf: Listing;
   apps: Application[];
+  enhance?: Enhance;
+  direct: boolean;
   busy: boolean;
   run: (app: string, key: string, prompt: string) => void;
 }) {
   const [key] = useState(() => crypto.randomUUID());
+  const [pending, setPending] = useState(false);
   const available = apps.filter((a) => a.enabled);
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
         const f = new FormData(e.currentTarget);
-        run(String(f.get("app")), key, String(f.get("prompt")));
+        if (!pending && !busy) run(String(f.get("app")), key, String(f.get("prompt")));
       }}
     >
       <p>
         {wf.name} · v{wf.version} ·{" "}
         {preview
           ? "模拟执行，只返回占位图"
-          : "使用真实算力，若已开启付费接力可能转至 RunningHub 并单独计费"}
+          : direct
+            ? "直连 RunningHub · Seedream 5.5，将单独计费，不使用原工作流的种子和步数。"
+            : "使用真实算力，若已开启付费接力可能转至 RunningHub 并单独计费"}
       </p>
       <label>
         使用应用额度
@@ -1087,12 +1222,9 @@ function Run({
           ))}
         </select>
       </label>
-      <label>
-        提示词
-        <textarea name="prompt" required maxLength={2000} placeholder="描述想要生成的画面" />
-      </label>
+      <PromptEditor enhance={enhance} busy={busy} onPending={setPending} />
       {!available.length && <small>请先创建或启用一个应用</small>}
-      <button className="primary" disabled={busy || !available.length}>
+      <button className="primary" disabled={pending || busy || !available.length}>
         {preview ? "提交模拟任务" : "确认使用 GPU"}
       </button>
     </form>

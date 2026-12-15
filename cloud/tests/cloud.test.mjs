@@ -31,10 +31,22 @@ const adminKey = randomBytes(32).toString("hex");
 const bridgeKey = randomBytes(32).toString("hex");
 const paidCalls = [];
 let price = 0.08;
+const refinements = [];
 let mf, db;
 
 async function runpod(request) {
   const { origin, pathname } = new URL(request.url);
+  if (origin === "https://api.deepseek.com") {
+    assert.equal(request.headers.get("Authorization"), "Bearer private-ds-key");
+    if (pathname === "/user/balance") return Response.json({ is_available: true });
+    assert.equal(pathname, "/chat/completions");
+    const body = await request.json();
+    refinements.push(body);
+    if (body.messages[1].content === "lost") return new Response("private-ds-key", { status: 502 });
+    return Response.json({
+      choices: [{ message: { content: "refined prompt" }, finish_reason: "stop" }],
+    });
+  }
   if (origin === "https://rh-images-1252422369.cos.ap-beijing.myqcloud.com") {
     assert.equal(request.headers.has("Authorization"), false);
     return new Response(Buffer.from(png, "base64"));
@@ -137,6 +149,7 @@ before(async () => {
     ADMIN_TOKEN: adminKey,
     BRIDGE_TOKEN: bridgeKey,
     RUNNINGHUB_CN_KEY: "private-rh-key",
+    DEEPSEEK_API_KEY: "private-ds-key",
     LIBTV_ACCESS_KEY: "private-libtv-key",
     RUNPOD_API_KEY: "test-secret",
     RUNPOD_ENDPOINT_ID: "test-endpoint",
@@ -560,6 +573,74 @@ test("quote and balance checks, cancellation, stale heartbeat and ambiguous paid
   assert.equal((await adminPost("jobs/" + unknown.id + "/review", {})).status, 409);
   assert.equal(paidCalls.length, 2);
 });
+test("DeepSeek refinement requires admin and consent, provider checks never generate or reveal keys", async () => {
+  const path = "prompts/refine";
+  const input = { prompt: "a cat", consent: true, model: "arbitrary" };
+  const previous = paidCalls.length;
+  assert.equal((await adminPost(path, input, a)).status, 401);
+  assert.equal((await adminPost(path, { prompt: "sky" })).status, 422);
+  assert.equal((await adminPost(path, { prompt: " ".repeat(5), consent: true })).status, 422);
+  assert.equal((await adminPost(path, { prompt: "x".repeat(2001), consent: true })).status, 422);
+  assert.equal((await adminPost("compute/check/ADMIN_TOKEN", {})).status, 422);
+  assert.equal((await adminPost("compute/check/DEEPSEEK_API_KEY", {}, a)).status, 401);
+  assert.equal((await (await adminPost("compute/check/DEEPSEEK_API_KEY", {})).json()).available, true);
+  assert.equal((await (await adminPost("compute/check/RUNNINGHUB_CN_KEY", {})).json()).currency, "CNY");
+  assert.equal(refinements.length, 0);
+  const enhanced = await (await adminPost(path, input)).json();
+  assert.equal(enhanced.prompt, "refined prompt");
+  assert.equal(refinements[0].model, "deepseek-flash");
+  assert.equal(refinements[0].messages[1].content, "a cat");
+  const failed = await adminPost(path, { ...input, prompt: "lost" });
+  assert.equal(failed.status, 502);
+  assert.doesNotMatch(await failed.text(), /private-ds-key/);
+  assert.doesNotMatch(await (await get("/admin/overview", adminKey)).text(), /private-ds-key/);
+  assert.equal(refinements.length, 2);
+  assert.equal(paidCalls.length, previous);
+});
+
+test("direct RunningHub is opt-in, app scoped and budgeted even without Colab or RunPod", async () => {
+  const clean = await workspace({ ADMIN_TOKEN: adminKey, RUNNINGHUB_CN_KEY: "private-rh-key" });
+  const previous = paidCalls.length;
+  try {
+    const local = await initialize(clean);
+    const post = (path, key, body, id = "ping") =>
+      clean.dispatchFetch("https://test.local" + path, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + key,
+          "Idempotency-Key": id,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    const set = (v) =>
+      post("/admin/compute", adminKey, { ...hybridConfig, enabled: 2, audience: "a", ...v });
+    const run = (key, id) => post(route, key, { overrides: { prompt: "sample" } }, id);
+    assert.equal((await run(a, "disabled")).status, 503);
+    assert.equal((await set({ consent: false })).status, 422);
+    assert.equal((await set({ channel: "" })).status, 422);
+    assert.equal((await set({})).status, 200);
+    assert.equal((await run(b, "wrongapp")).status, 403);
+    const wait = async (id) => {
+      for (let i = 0; i < 60; i++) {
+        const row = await local.prepare("SELECT * FROM jobs WHERE id=?").bind(id).first();
+        if (["done", "failed", "uncertain"].includes(row.state)) return row;
+        await sleep(100);
+      }
+      assert.fail("unexpected bridge queue");
+    };
+    const order = await (await run(a, "first")).json();
+    assert.equal((await wait(order.id)).state, "done");
+    assert.equal((await (await run(a, "first")).json()).id, order.id);
+    const blocked = await (await run(a, "second")).json();
+    assert.equal((await wait(blocked.id)).state, "failed");
+    assert.equal(paidCalls.length, previous + 1);
+    assert.equal(await local.prepare("SELECT wake_until FROM compute").first("wake_until"), 0);
+  } finally {
+    await clean.dispose();
+  }
+});
+
 test("a Colab-only installation queues with no RunPod key and releases pending slots when disabled", async () => {
   const clean = await workspace({ ADMIN_TOKEN: adminKey, BRIDGE_TOKEN: bridgeKey });
   try {
