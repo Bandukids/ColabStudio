@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..config import BACKEND_DIR
 from ..db import get_conn, now_iso
 
 
@@ -207,7 +208,12 @@ def _svd_img2vid() -> dict[str, Any]:
     }
 
 
-BUILTIN_APPS = [_sdxl_txt2img, _flux_schnell, _sdxl_img2img, _svd_img2vid]
+def _z_image_turbo() -> dict[str, Any]:
+    path = BACKEND_DIR / "app" / "builtin_workflows" / "z-image-turbo.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+BUILTIN_APPS = [_sdxl_txt2img, _flux_schnell, _sdxl_img2img, _svd_img2vid, _z_image_turbo]
 
 
 def seed_builtin_apps() -> None:

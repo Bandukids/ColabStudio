@@ -1,0 +1,11 @@
+.wrangler/
+/public/
+node_modules/
+.env*
+.dev.vars*
+!.dev.vars.example
+wrangler.production.json
+*.local.json
+*.key.txt
+*.dpapi
+job-*.png

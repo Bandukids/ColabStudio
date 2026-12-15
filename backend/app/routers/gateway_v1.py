@@ -204,6 +204,7 @@ class OpenAIImageRequest(BaseModel):
 
 
 class V1WakeRequest(BaseModel):
+    warm_z_image: bool = False
     gpu_type: str | None = None
     machine_shape: str | None = None
     use_drive_snapshot: bool | None = None
@@ -670,10 +671,15 @@ def v1_runner_status() -> dict[str, Any]:
 
 @router.post("/runner/wake", dependencies=[Depends(require_v1_auth)])
 def v1_runner_wake(body: V1WakeRequest | None = None) -> dict[str, Any]:
+    warm = {}
+    if body and body.warm_z_image:
+        workflow = fetch_workflow("z-image-turbo", include_graphs=False)
+        warm["required_models"] = (workflow.get("deps") or {}).get("models") or []
     st = lifecycle.ensure_ready(
         gpu_type=body.gpu_type if body else None,
         machine_shape=body.machine_shape if body else None,
         use_drive_snapshot=body.use_drive_snapshot if body else None,
+        **warm,
     )
     return {
         "state": st["state"],

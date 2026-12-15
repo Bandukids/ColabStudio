@@ -2,6 +2,8 @@
 
 把 **Google Colab GPU** 藏在后台静默运行，在本地提供 **原生 ComfyUI 工作台**、**离线作品库** 与 **安全隔离的三层对外 API 网关（含一键公网 HTTPS 隧道 & OpenAI Images 兼容接口）**。
 
+需要在个人电脑关机时继续接收网站任务，可使用独立的 [ColabStudio Cloud 控制台和发布中心](cloud/README.md)。轻量版使用 Cloudflare Workers、Workflows 和 SQLite Durable Objects，图片保留 24 小时。在 Windows 上双击 [Start-Preview.cmd](cloud/Start-Preview.cmd) 启动本地预演，无需登录 Cloudflare 或启动 GPU。控制台支持只读导入 AIVideo 账号、按应用限制 RunningHub 付费接力，以及在允许此用途的环境中通过常驻网关按需唤醒 Colab。原有 RunPod 路径保留。
+
 ## 核心特性
 
 - **极简三视图桌面壳**（Light `Atelier Paper` / Dark `Obsidian Atelier` 双主题，支持 Windows `pywebview` 独立托盘 `.exe`）

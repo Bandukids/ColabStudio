@@ -8,6 +8,7 @@ BACKEND_DIR = ROOT_DIR / "backend"
 DESKTOP_DIR = ROOT_DIR / "desktop"
 
 datas = [
+    (str(BACKEND_DIR / "app" / "builtin_workflows" / "z-image-turbo.json"), "backend/app/builtin_workflows"),
     (str(ROOT_DIR / "frontend" / "dist"), "frontend/dist"),
     (str(BACKEND_DIR / "agent" / "colab_agent.py"), "backend/agent"),
     (str(DESKTOP_DIR / "icon.png"), "desktop"),

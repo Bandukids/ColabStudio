@@ -1,0 +1,45 @@
+{
+  "name": "colabstudio-cloud",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "console": "tsc -p console && node scripts/build-console.mjs",
+    "dev": "npm run console && wrangler dev --local --ip 127.0.0.1",
+    "preview": "npm run console && node scripts/preview.mjs",
+    "check": "tsc --noEmit && npm run console && wrangler deploy --dry-run",
+    "check:lite": "tsc --noEmit && npm run console && wrangler deploy --config wrangler.lite.jsonc --dry-run",
+    "deploy:lite": "npm run check:lite && wrangler deploy --config wrangler.lite.jsonc",
+    "admin": "node scripts/admin-key.mjs",
+    "accounts": "node scripts/accounts.mjs",
+    "bridge": "node scripts/bridge.mjs",
+    "predeploy": "npm run console",
+    "test": "node --test tests/*.test.mjs",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "key": "node scripts/key.mjs",
+    "provision": "node scripts/provision.mjs",
+    "configure": "node scripts/configure.mjs",
+    "client": "node scripts/client.mjs",
+    "sync:prompt": "node scripts/sync-prompt.mjs",
+    "deploy": "node scripts/deploy.mjs"
+  },
+  "dependencies": {
+    "hono": "4.13.26"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261214.1",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "esbuild": "0.28.2",
+    "lucide-react": "0.469.0",
+    "miniflare": "5.20261208.1",
+    "prettier": "3.6.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.173.1"
+  }
+}

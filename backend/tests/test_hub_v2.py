@@ -308,6 +308,28 @@ def test_workflows_crud_import_export_and_inspector(v2_client):
 # ---------------------------------------------------------------------------
 
 
+def test_bridge_wake_prepares_builtin_models_only(v2_client, monkeypatch):
+    client, _, _, _ = v2_client
+    from app.routers import gateway_v1
+    from app.services.public_tunnel import create_public_gateway_app
+
+    arguments = {}
+    def wake(**kwargs):
+        arguments.update(kwargs)
+        return dict(state="ALLOCATING", busy=True, progress=5, message="")
+
+    monkeypatch.setattr(gateway_v1.lifecycle, "ensure_ready", wake)
+    key = client.post("/api/gateway/keys", json={"name": "bridge"}).json()["api_key"]
+    gateway = TestClient(create_public_gateway_app())
+    request = {"warm_z_image": True}
+    assert gateway.post("/v1/runner/wake", json=request).status_code == 401
+    response = gateway.post("/v1/runner/wake", json=request, headers={"Authorization": "Bearer " + key})
+    assert response.status_code == 200
+    assert {m["filename"] for m in arguments["required_models"]} == {
+        "ae.safetensors", "qwen_3_4b_fp8_mixed.safetensors", "z_image_turbo_int8_convrot.safetensors",
+    }
+
+
 def test_public_gateway_isolation_auth_rate_limit_and_ssrf(v2_client):
     client, _, _, _ = v2_client
     from app.db import get_conn

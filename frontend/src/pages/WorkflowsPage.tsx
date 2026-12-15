@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
   Check,
+  CloudUpload,
   Code2,
   Copy,
   Cpu,
@@ -30,6 +31,8 @@ import {
 import type { GatewayStatus, RunnerStatus, WorkflowRecord } from "../hub/api";
 import { categoryCoverClass, isWorkflowRunnable, WORKFLOW_CATEGORIES } from "../hub/helpers";
 import { ApiJobsPanel } from "../components/ApiJobsPanel";
+
+const CloudPublishModal = React.lazy(() => import("../components/CloudPublishModal"));
 
 export interface WorkflowsPageProps {
   workflows: WorkflowRecord[];
@@ -89,6 +92,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
   onTogglePublicTunnel,
   onToast,
 }) => {
+  const [publishing, setPublishing] = useState<WorkflowRecord | null>(null);
   const [category, setCategory] = useState<string>("全部");
   const [query, setQuery] = useState("");
   const [dragActive, setDragActive] = useState(false);
@@ -213,6 +217,11 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
             <button onClick={() => fileRef.current?.click()} className="cs-btn-secondary px-3.5 py-2 text-xs sm:text-sm">
               <Upload className="h-4 w-4" />
               导入 JSON / PNG
+            </button>
+            <button type="button" disabled={!workflows.length} aria-haspopup="dialog"
+              className="cs-btn-secondary px-3 py-2 text-xs"
+              onClick={() => setPublishing(workflows.find(w => w.slug === "z-image-turbo") ?? workflows[0])}>
+              <CloudUpload size={16} /> 云端发布
             </button>
             <button onClick={onOpenApiKeys} className="cs-btn-secondary px-3.5 py-2 text-xs sm:text-sm">
               <KeyRound className="h-4 w-4 text-[var(--info)]" />
@@ -588,6 +597,13 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                       </button>
                       {menuOpen && (
                         <div className="absolute right-0 top-7 z-30 w-48 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 text-xs shadow-[var(--shadow-float)]">
+                          {isWorkflowRunnable(wf) && (
+                            <button type="button"
+                              onClick={() => { setOpenMenuId(null); setPublishing(wf); }}
+                              className="flex w-full items-center gap-2 px-3 py-2 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]">
+                              <CloudUpload size={14} className="text-[var(--brand)]" />发布到云端
+                            </button>
+                          )}
                           <button
                             onClick={() => {
                               setOpenMenuId(null);
@@ -699,6 +715,11 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
             );
           })}
         </div>
+      )}
+      {publishing && (
+        <React.Suspense fallback={null}>
+          <CloudPublishModal workflows={workflows} initial={publishing} onClose={() => setPublishing(null)} />
+        </React.Suspense>
       )}
     </div>
   );

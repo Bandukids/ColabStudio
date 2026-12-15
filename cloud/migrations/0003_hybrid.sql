@@ -1,0 +1,25 @@
+CREATE TABLE IF NOT EXISTS compute (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ revision INTEGER NOT NULL DEFAULT 0,
+ enabled INTEGER NOT NULL DEFAULT 0,
+ channel TEXT NOT NULL DEFAULT '',
+ audience TEXT NOT NULL DEFAULT '',
+ max_price REAL NOT NULL DEFAULT 0,
+ reserve REAL NOT NULL DEFAULT 0,
+ daily INTEGER NOT NULL DEFAULT 0,
+ runner TEXT NOT NULL DEFAULT 'offline',
+ seen INTEGER NOT NULL DEFAULT 0,
+ wake_until INTEGER NOT NULL DEFAULT 0,
+ watchdog INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO compute(id) VALUES(1);
+
+CREATE TABLE IF NOT EXISTS paid_dispatch (
+ job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+ channel TEXT NOT NULL,
+ estimate REAL NOT NULL,
+ currency TEXT NOT NULL,
+ created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS paid_day ON paid_dispatch(created_at);
+CREATE INDEX IF NOT EXISTS jobs_bridge ON jobs(provider_id,state);
