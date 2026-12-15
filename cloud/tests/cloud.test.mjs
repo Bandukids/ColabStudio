@@ -31,6 +31,7 @@ const adminKey = randomBytes(32).toString("hex");
 const bridgeKey = randomBytes(32).toString("hex");
 const paidCalls = [];
 let price = 0.08;
+let unavailablePath = "";
 const refinements = [];
 let mf, db;
 
@@ -54,6 +55,7 @@ async function runpod(request) {
   if (origin === "https://www.runninghub.cn") {
     assert.equal(request.headers.get("Authorization"), "Bearer private-rh-key");
     const payload = await request.json();
+    if (pathname === unavailablePath) return new Response("private-rh-key", { status: 503 });
     if (pathname === "/uc/openapi/accountStatus")
       return Response.json({ data: { remainMoney: "3.85" } });
     if (pathname === "/openapi/v2/price-preview/seedream-v5.5/text-to-image")
@@ -68,7 +70,11 @@ async function runpod(request) {
     return Response.json({
       status: "SUCCESS",
       taskId: "paid-job",
-      results: [{ url: "https://rh-images-1252422369.cos.ap-beijing.myqcloud.com/output/image.png" }],
+      results: [
+        {
+          url: "https://rh-images-1252422369.cos.ap-beijing.myqcloud.com/output/image.png",
+        },
+      ],
     });
   }
   assert.equal(origin, "https://api.runpod.ai");
@@ -89,12 +95,20 @@ async function runpod(request) {
   reads.set(id, (reads.get(id) ?? 0) + 1);
   if (prompt === "slow" && reads.get(id) === 1) return Response.json({ id, status: "IN_PROGRESS" });
   if (prompt === "failed")
-    return Response.json({ id, status: "FAILED", error: "private upstream error" });
+    return Response.json({
+      id,
+      status: "FAILED",
+      error: "private upstream error",
+    });
   const image =
     prompt === "bad"
       ? { type: "s3_url", data: "https://invalid.example" }
       : { type: "base64", data: png };
-  return Response.json({ id, status: "COMPLETED", output: { images: [image] } });
+  return Response.json({
+    id,
+    status: "COMPLETED",
+    output: { images: [image] },
+  });
 }
 
 async function workspace(bindings) {
@@ -292,7 +306,11 @@ test("daily budget, replay at quota and disabled credentials", async () => {
 });
 
 test("a server-side client can start, resume, and download; expired keys create a new job", async () => {
-  const config = { origin: "https://test.local", apiKey: a, request: mf.dispatchFetch.bind(mf) };
+  const config = {
+    origin: "https://test.local",
+    apiKey: a,
+    request: mf.dispatchFetch.bind(mf),
+  };
   const api = createClient(config);
   assert.throws(() => createClient({ ...config, origin: "http://example.com" }));
   assert.equal((await api.workflows()).data[0].runnable, true);
@@ -321,7 +339,13 @@ test("cron recovers interrupted dispatch and never resubmits an ambiguous paid r
       .bind(
         id,
         id,
-        JSON.stringify({ prompt: "recover", seed: 1, width: 512, height: 512, steps: 8 }),
+        JSON.stringify({
+          prompt: "recover",
+          seed: 1,
+          width: 512,
+          height: 512,
+          steps: 8,
+        }),
         state,
         age,
         age,
@@ -338,7 +362,10 @@ test("cron recovers interrupted dispatch and never resubmits an ambiguous paid r
 const adminPost = (path, body, auth = adminKey) =>
   mf.dispatchFetch("https://test.local/admin/" + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + auth },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + auth,
+    },
     body: JSON.stringify(body),
   });
 const template = JSON.parse(readFileSync("src/z-image-turbo.json", "utf8"));
@@ -387,7 +414,11 @@ test("only local desktop origins receive cross-origin management permission", as
 });
 
 test("publish validates dependency manifest, removes metadata and rejects unknown nodes", async () => {
-  const body = { latest: 0, name: "文章封面", graph: structuredClone(template) };
+  const body = {
+    latest: 0,
+    name: "文章封面",
+    graph: structuredClone(template),
+  };
   const publish = () => adminPost("workflows/cover/publish", body);
   body.graph["57:28"].inputs.unet_name = "missing.safetensors";
   assert.equal((await publish()).status, 422);
@@ -474,10 +505,14 @@ const bridgeRequest = (path, body, auth = bridgeKey) =>
     },
     body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
   });
-const sync = async (state, watchdog = true) => (await bridgeRequest("sync", { state, watchdog })).json();
+const sync = async (state, watchdog = true) =>
+  (await bridgeRequest("sync", { state, watchdog })).json();
 async function waitColab(job) {
   for (let n = 0; n < 60; n++) {
-    const row = await db.prepare("SELECT provider_id,state FROM jobs WHERE id=?").bind(job.id).first();
+    const row = await db
+      .prepare("SELECT provider_id,state FROM jobs WHERE id=?")
+      .bind(job.id)
+      .first();
     if (row.provider_id === "bridge:waiting") return;
     await sleep(100);
   }
@@ -526,7 +561,10 @@ test("paid fallback on cold start, then Colab takes new work without duplicate b
   assert.equal((await sync("READY")).job.id, pending.id);
   assert.equal((await bridgeRequest("result/" + cold.id, Buffer.from(png, "base64"))).status, 404);
   assert.equal((await bridgeRequest("result/" + pending.id, Buffer.from("bad"))).status, 422);
-  assert.equal((await bridgeRequest("result/" + pending.id, Buffer.from(png, "base64"))).status, 200);
+  assert.equal(
+    (await bridgeRequest("result/" + pending.id, Buffer.from(png, "base64"))).status,
+    200,
+  );
   assert.equal((await terminal(pending.id, b)).provider, "colab");
   assert.equal((await (await submit("hybrid-cold", "sky", b)).json()).id, cold.id);
   const warm = await (await submit("hybrid-warm", "warm", b)).json();
@@ -539,7 +577,10 @@ test("paid fallback on cold start, then Colab takes new work without duplicate b
 });
 
 test("quote and balance checks, cancellation, stale heartbeat and ambiguous paid POST", async () => {
-  assert.equal((await adminPost("compute", { ...hybridConfig, revision: 1, daily: 5 })).status, 200);
+  assert.equal(
+    (await adminPost("compute", { ...hybridConfig, revision: 1, daily: 5 })).status,
+    200,
+  );
   await sync("RELEASING", false);
   price = 0.8;
   const rejected = await (await submit("too-expensive", "expensive", b)).json();
@@ -551,7 +592,14 @@ test("quote and balance checks, cancellation, stale heartbeat and ambiguous paid
   assert.equal(r.status, 200);
   price = 0.08;
   assert.equal(
-    (await adminPost("compute", { ...hybridConfig, revision: 2, daily: 5, reserve: 4 })).status,
+    (
+      await adminPost("compute", {
+        ...hybridConfig,
+        revision: 2,
+        daily: 5,
+        reserve: 4,
+      })
+    ).status,
     200,
   );
   const low = await (await submit("balance", "balance", b)).json();
@@ -559,7 +607,10 @@ test("quote and balance checks, cancellation, stale heartbeat and ambiguous paid
   await sync("READY");
   await bridgeRequest("result/" + low.id, Buffer.from(png, "base64"));
   assert.equal(paidCalls.length, 1);
-  assert.equal((await adminPost("compute", { ...hybridConfig, revision: 3, daily: 5 })).status, 200);
+  assert.equal(
+    (await adminPost("compute", { ...hybridConfig, revision: 3, daily: 5 })).status,
+    200,
+  );
   await db.prepare("UPDATE compute SET seen=1").run();
   const unknown = await (await submit("lost-rh", "unknown rh", b)).json();
   assert.equal((await terminal(unknown.id, b)).state, "uncertain");
@@ -583,8 +634,14 @@ test("DeepSeek refinement requires admin and consent, provider checks never gene
   assert.equal((await adminPost(path, { prompt: "x".repeat(2001), consent: true })).status, 422);
   assert.equal((await adminPost("compute/check/ADMIN_TOKEN", {})).status, 422);
   assert.equal((await adminPost("compute/check/DEEPSEEK_API_KEY", {}, a)).status, 401);
-  assert.equal((await (await adminPost("compute/check/DEEPSEEK_API_KEY", {})).json()).available, true);
-  assert.equal((await (await adminPost("compute/check/RUNNINGHUB_CN_KEY", {})).json()).currency, "CNY");
+  assert.equal(
+    (await (await adminPost("compute/check/DEEPSEEK_API_KEY", {})).json()).available,
+    true,
+  );
+  assert.equal(
+    (await (await adminPost("compute/check/RUNNINGHUB_CN_KEY", {})).json()).currency,
+    "CNY",
+  );
   assert.equal(refinements.length, 0);
   const enhanced = await (await adminPost(path, input)).json();
   assert.equal(enhanced.prompt, "refined prompt");
@@ -598,8 +655,31 @@ test("DeepSeek refinement requires admin and consent, provider checks never gene
   assert.equal(paidCalls.length, previous);
 });
 
+test("RunningHub checks distinguish account and price outages without echoing provider data", async () => {
+  const previous = paidCalls.length;
+  try {
+    for (const [path, stage] of [
+      ["/uc/openapi/accountStatus", "账户"],
+      ["/openapi/v2/price-preview/seedream-v5.5/text-to-image", "报价"],
+    ]) {
+      unavailablePath = path;
+      const res = await adminPost("compute/check/RUNNINGHUB_CN_KEY", {});
+      assert.equal(res.status, 502);
+      assert.deepEqual(await res.json(), {
+        error: `RunningHub ${stage}查询失败（HTTP 503）`,
+      });
+    }
+    assert.equal(paidCalls.length, previous);
+  } finally {
+    unavailablePath = "";
+  }
+});
+
 test("direct RunningHub is opt-in, app scoped and budgeted even without Colab or RunPod", async () => {
-  const clean = await workspace({ ADMIN_TOKEN: adminKey, RUNNINGHUB_CN_KEY: "private-rh-key" });
+  const clean = await workspace({
+    ADMIN_TOKEN: adminKey,
+    RUNNINGHUB_CN_KEY: "private-rh-key",
+  });
   const previous = paidCalls.length;
   try {
     const local = await initialize(clean);
@@ -614,7 +694,12 @@ test("direct RunningHub is opt-in, app scoped and budgeted even without Colab or
         body: JSON.stringify(body),
       });
     const set = (v) =>
-      post("/admin/compute", adminKey, { ...hybridConfig, enabled: 2, audience: "a", ...v });
+      post("/admin/compute", adminKey, {
+        ...hybridConfig,
+        enabled: 2,
+        audience: "a",
+        ...v,
+      });
     const run = (key, id) => post(route, key, { overrides: { prompt: "sample" } }, id);
     assert.equal((await run(a, "disabled")).status, 503);
     assert.equal((await set({ consent: false })).status, 422);
@@ -642,7 +727,10 @@ test("direct RunningHub is opt-in, app scoped and budgeted even without Colab or
 });
 
 test("a Colab-only installation queues with no RunPod key and releases pending slots when disabled", async () => {
-  const clean = await workspace({ ADMIN_TOKEN: adminKey, BRIDGE_TOKEN: bridgeKey });
+  const clean = await workspace({
+    ADMIN_TOKEN: adminKey,
+    BRIDGE_TOKEN: bridgeKey,
+  });
   try {
     const local = await initialize(clean);
     const request = (path, key, body) =>
@@ -656,10 +744,18 @@ test("a Colab-only installation queues with no RunPod key and releases pending s
         body: JSON.stringify(body),
       });
     assert.equal(
-      (await request("admin/compute", adminKey, { enabled: 1, channel: "", revision: 0 })).status,
+      (
+        await request("admin/compute", adminKey, {
+          enabled: 1,
+          channel: "",
+          revision: 0,
+        })
+      ).status,
       200,
     );
-    const accepted = await request(route.slice(1), a, { overrides: { prompt: "offline" } });
+    const accepted = await request(route.slice(1), a, {
+      overrides: { prompt: "offline" },
+    });
     assert.equal(accepted.status, 202);
     const { id } = await accepted.json();
     for (let i = 0; i < 50; i++) {
@@ -673,11 +769,20 @@ test("a Colab-only installation queues with no RunPod key and releases pending s
       await sleep(100);
     }
     const report = await (
-      await request("bridge/sync", bridgeKey, { state: "COLD", watchdog: false })
+      await request("bridge/sync", bridgeKey, {
+        state: "COLD",
+        watchdog: false,
+      })
     ).json();
     assert.equal(report.wake, true);
     assert.equal(
-      (await request("admin/compute", adminKey, { enabled: 0, channel: "", revision: 1 })).status,
+      (
+        await request("admin/compute", adminKey, {
+          enabled: 0,
+          channel: "",
+          revision: 1,
+        })
+      ).status,
       200,
     );
     assert.equal(
@@ -710,7 +815,16 @@ test("connector uses loopback only, throttles wakes and never forwards cloud cre
             state === "COLD"
               ? { wake: true }
               : {
-                  job: { id, overrides: { prompt: "x", width: 1024, height: 1024, steps: 8, seed: 1 } },
+                  job: {
+                    id,
+                    overrides: {
+                      prompt: "x",
+                      width: 1024,
+                      height: 1024,
+                      steps: 8,
+                      seed: 1,
+                    },
+                  },
                 },
           );
         assert.equal(pathname, "/bridge/result/" + id);
@@ -734,7 +848,13 @@ test("connector uses loopback only, throttles wakes and never forwards cloud cre
       if (pathname === "/v1/jobs/local-job")
         return Response.json({
           state: "done",
-          outputs: [{ id: "png", mime: "image/png", url: "https://untrusted.example/file" }],
+          outputs: [
+            {
+              id: "png",
+              mime: "image/png",
+              url: "https://untrusted.example/file",
+            },
+          ],
         });
       assert.equal(pathname, "/v1/files/png");
       return new Response(Buffer.from(png, "base64"));

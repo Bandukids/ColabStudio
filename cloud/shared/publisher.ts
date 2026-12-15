@@ -46,7 +46,7 @@ export function controller(origin: string, token: string) {
       credentials: "omit",
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(path.startsWith("/compute/check/") ? 45000 : 20000),
     });
     if (!res.ok)
       throw new Error((await res.json().catch(() => null))?.error ?? "请求失败 HTTP " + res.status);

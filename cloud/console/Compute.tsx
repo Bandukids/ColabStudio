@@ -18,7 +18,13 @@ export type ComputeData = {
   inventory: {
     linked: boolean;
     slots: string[];
-    accounts: Array<{ provider: string; mode: string; enabled: boolean; slot: string; cap: number }>;
+    accounts: Array<{
+      provider: string;
+      mode: string;
+      enabled: boolean;
+      slot: string;
+      cap: number;
+    }>;
   };
 };
 const names: Record<string, string> = {
@@ -69,9 +75,12 @@ export function Compute({
   preview: boolean;
   busy: boolean;
   save: (body: unknown) => void;
-  verify: (
-    slot: string,
-  ) => Promise<{ available: boolean; model: string; currency?: string; quote?: number }>;
+  verify: (slot: string) => Promise<{
+    available: boolean;
+    model: string;
+    currency?: string;
+    quote?: number;
+  }>;
   assistant: import("react").ReactNode;
   runpod: boolean;
   open: () => void;
@@ -91,8 +100,11 @@ export function Compute({
           ? `1024 × 1024 预估 ${s.quote} ${s.currency}`
           : "账户有可用余额"
         : "账户已连接，余额不足";
-    } catch {
-      text = "未能确认账户或报价";
+    } catch (error) {
+      text =
+        error instanceof Error && error.message.startsWith("RunningHub ")
+          ? error.message
+          : "未能确认账户或报价";
     } finally {
       setChecking("");
     }
@@ -113,7 +125,9 @@ export function Compute({
             <Network />
             自动切换
           </h2>
-          <span className={"badge " + (d.enabled ? "done" : "")}>{d.enabled ? "已启用" : "未启用"}</span>
+          <span className={"badge " + (d.enabled ? "done" : "")}>
+            {d.enabled ? "已启用" : "未启用"}
+          </span>
         </div>
         <div className="steps">
           <div>
@@ -140,7 +154,9 @@ export function Compute({
           <ArrowRight />
           <div>
             <small>空闲自动释放</small>
-            <strong>{ready ? "看门狗运行中" : d.runner === "READY" ? "未检测到看门狗" : "待机"}</strong>
+            <strong>
+              {ready ? "看门狗运行中" : d.runner === "READY" ? "未检测到看门狗" : "待机"}
+            </strong>
           </div>
           <div>
             <small>今日付费预留 · UTC</small>
@@ -302,7 +318,8 @@ export function Compute({
                     />
                     <span>
                       允许将提示词发送至 {channelName(key)}，改用 Seedream 5.5
-                      单独计费。画风会变化，不沿用种子与采样步数。{preview && "本次仅模拟。"}
+                      单独计费。画风会变化，不沿用种子与采样步数。
+                      {preview && "本次仅模拟。"}
                     </span>
                   </label>
                 </div>
@@ -333,15 +350,16 @@ export function Compute({
               {checks[k.name] && <small role="status">{checks[k.name]}</small>}
             </div>
             <div className="tools">
-              {k.configured && (k.name === "DEEPSEEK_API_KEY" || k.name.startsWith("RUNNINGHUB_")) && (
-                <button className="small" disabled={!!checking} onClick={() => check(k.name)}>
-                  {checking === k.name
-                    ? "检查中…"
-                    : k.name === "DEEPSEEK_API_KEY"
-                      ? "验证账户"
-                      : "查报价"}
-                </button>
-              )}
+              {k.configured &&
+                (k.name === "DEEPSEEK_API_KEY" || k.name.startsWith("RUNNINGHUB_")) && (
+                  <button className="small" disabled={!!checking} onClick={() => check(k.name)}>
+                    {checking === k.name
+                      ? "检查中…"
+                      : k.name === "DEEPSEEK_API_KEY"
+                        ? "验证账户"
+                        : "查报价"}
+                  </button>
+                )}
               <span className={"badge " + (k.configured ? "done" : "")}>
                 {k.configured
                   ? d.enabled && d.channel === k.name

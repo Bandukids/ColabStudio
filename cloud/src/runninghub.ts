@@ -13,45 +13,89 @@ interface Reply {
   status?: string;
   results?: Array<{ url: string }>;
 }
+export class RunningHubCheckError extends Error {}
+
 async function api(env: Env, channel: string, path: string, body: unknown): Promise<Reply> {
   const key = secret(env, channel);
   if (!key || !rhKey.test(channel)) throw new Error("unconfigured");
   const origin = channel.startsWith("RUNNINGHUB_CN_")
     ? "https://www.runninghub.cn"
     : "https://www.runninghub.ai";
-  const r = await fetch(origin + path, {
-    method: "POST",
-    redirect: "manual",
-    signal: AbortSignal.timeout(12000),
-    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error("provider_error");
-  return r.json<Reply>();
+  const stage =
+    path === "/uc/openapi/accountStatus"
+      ? "账户"
+      : path.startsWith("/openapi/v2/price-preview/")
+        ? "报价"
+        : "";
+  // Two read-only checks plus one submission must fit the one-minute dispatch step.
+  const signal = AbortSignal.timeout(stage ? 18000 : 12000);
+  try {
+    const r = await fetch(origin + path, {
+      method: "POST",
+      redirect: "manual",
+      signal,
+      headers: {
+        Authorization: "Bearer " + key,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+      if (stage) throw new RunningHubCheckError(`RunningHub ${stage}查询失败（HTTP ${r.status}）`);
+      throw new Error("provider_error");
+    }
+    return await r.json<Reply>();
+  } catch (error) {
+    if (!stage || error instanceof RunningHubCheckError) throw error;
+    const detail = signal.aborted
+      ? "超时"
+      : error instanceof SyntaxError
+        ? "响应格式异常"
+        : "连接失败";
+    throw new RunningHubCheckError(`RunningHub ${stage}查询${detail}`);
+  }
 }
 
-export async function runninghubStatus(env: Env, channel: string) {
-  const wallet = await api(env, channel, "/uc/openapi/accountStatus", { apikey: secret(env, channel) });
-  const balance = wallet.data?.remainMoney;
-  if (wallet.errorCode || balance == null || !Number.isFinite(Number(balance)))
-    throw new Error("account_unavailable");
-  const currency = channel.startsWith("RUNNINGHUB_CN_") ? "CNY" : "USD";
-  const price = await api(env, channel, "/openapi/v2/price-preview/" + route, {
-    prompt: "Blue sky",
-    width: 1024,
-    height: 1024,
-    outputFormat: "png",
+async function preflight(env: Env, channel: string, payload: unknown) {
+  const wallet = await api(env, channel, "/uc/openapi/accountStatus", {
+    apikey: secret(env, channel),
   });
-  const quote = price.estimatedPrice;
+  const raw = wallet?.data?.remainMoney;
+  const balance = Number(raw);
   if (
-    price.errorCode ||
+    wallet?.errorCode ||
+    !Number.isFinite(balance) ||
+    (typeof raw !== "number" && !(typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw)))
+  )
+    throw new RunningHubCheckError("RunningHub 账户未返回有效余额，请核对站点和权限");
+  const currency = channel.startsWith("RUNNINGHUB_CN_") ? "CNY" : "USD";
+  const price = await api(env, channel, "/openapi/v2/price-preview/" + route, payload);
+  const quote = price?.estimatedPrice;
+  if (
+    price?.errorCode ||
+    !price ||
     price.currency !== currency ||
     typeof quote !== "number" ||
     !Number.isFinite(quote) ||
     quote < 0
   )
-    throw new Error("quote_unavailable");
-  return { available: Number(balance) >= quote, model: "seedream-5.5", currency, quote };
+    throw new RunningHubCheckError("RunningHub 账户已连接，未取得有效报价");
+  return { balance, currency, quote };
+}
+
+export async function runninghubStatus(env: Env, channel: string) {
+  const { balance, currency, quote } = await preflight(env, channel, {
+    prompt: "Blue sky",
+    width: 1024,
+    height: 1024,
+    outputFormat: "png",
+  });
+  return {
+    available: balance >= quote,
+    model: "seedream-5.5",
+    currency,
+    quote,
+  };
 }
 
 // Only the preflight stage may decide to wait for Colab. After reserving a
@@ -85,7 +129,6 @@ export async function hybridSubmit(env: Env, job: Job) {
     .bind(today - (today % 86400), p.daily, channel)
     .first();
   if (blocked) return wait;
-  const currency = channel.startsWith("RUNNINGHUB_CN_") ? "CNY" : "USD";
   const payload = {
     prompt: params.prompt,
     width: params.width,
@@ -93,29 +136,12 @@ export async function hybridSubmit(env: Env, job: Job) {
     outputFormat: "png",
   };
   let estimate: number;
+  let currency: string;
   try {
-    const wallet = await api(env, channel, "/uc/openapi/accountStatus", {
-      apikey: secret(env, channel),
-    });
-    const raw = wallet.data?.remainMoney;
-    if (
-      wallet.errorCode ||
-      (typeof raw !== "number" && !(typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw)))
-    )
-      return wait;
-    const balance = Number(raw);
-    const quote = await api(env, channel, "/openapi/v2/price-preview/" + route, payload);
-    estimate = quote.estimatedPrice!;
-    if (
-      quote.errorCode ||
-      quote.currency !== currency ||
-      !Number.isFinite(estimate) ||
-      estimate < 0 ||
-      estimate > p.max_price ||
-      !Number.isFinite(balance) ||
-      balance < estimate + p.reserve
-    )
-      return wait;
+    const check = await preflight(env, channel, payload);
+    estimate = check.quote;
+    currency = check.currency;
+    if (estimate > p.max_price || check.balance < estimate + p.reserve) return wait;
   } catch {
     return wait;
   }
@@ -185,7 +211,10 @@ export async function hybridPoll(env: Env, id: string, remote: string) {
   )
     return bad;
   // Never forward provider authorization to an object store.
-  const r = await fetch(target.toString(), { redirect: "manual", signal: AbortSignal.timeout(20000) });
+  const r = await fetch(target.toString(), {
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
   if (!r.ok || !r.body) throw new Error("download");
   if (Number(r.headers.get("content-length")) > maxBytes) return bad;
   const reader = r.body.getReader();
@@ -208,6 +237,8 @@ export async function hybridPoll(env: Env, id: string, remote: string) {
     offset += part.byteLength;
   }
   if (!validPng(bytes)) return bad;
-  await env.RESULTS.put(objectKey(id), bytes, { httpMetadata: { contentType: "image/png" } });
+  await env.RESULTS.put(objectKey(id), bytes, {
+    httpMetadata: { contentType: "image/png" },
+  });
   return { state: "done", size: n, ms: null } as const;
 }

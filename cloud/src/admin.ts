@@ -8,9 +8,12 @@ import { dispatch } from "./jobs";
 import { endpointHealth } from "./runpod";
 import { overview, setPolicy, secret, rhKey } from "./compute";
 import { deepseekStatus, refine } from "./deepseek";
-import { runninghubStatus } from "./runninghub";
+import { RunningHubCheckError, runninghubStatus } from "./runninghub";
 
-export const admin = new Hono<{ Bindings: Env; Variables: { appId: string } }>();
+export const admin = new Hono<{
+  Bindings: Env;
+  Variables: { appId: string };
+}>();
 admin.use(
   "*",
   cors({
@@ -37,7 +40,10 @@ admin.use("*", async (c, next) => {
 });
 admin.use(
   "*",
-  bodyLimit({ maxSize: 65536, onError: (c) => c.json({ error: "发布内容不能超过 64 KiB" }, 413) }),
+  bodyLimit({
+    maxSize: 65536,
+    onError: (c) => c.json({ error: "发布内容不能超过 64 KiB" }, 413),
+  }),
 );
 admin.onError((err, c) =>
   err instanceof SyntaxError
@@ -51,9 +57,12 @@ admin.post("/compute/check/:slot", async (c) => {
     return c.json({ error: "密钥未配置或不支持验证" }, 422);
   try {
     const check =
-      slot === "DEEPSEEK_API_KEY" ? await deepseekStatus(c.env) : await runninghubStatus(c.env, slot);
+      slot === "DEEPSEEK_API_KEY"
+        ? await deepseekStatus(c.env)
+        : await runninghubStatus(c.env, slot);
     return c.json(check);
-  } catch {
+  } catch (error) {
+    if (error instanceof RunningHubCheckError) return c.json({ error: error.message }, 502);
     return c.json({ error: "暂时无法核实账户或报价，请检查站点和权限。" }, 502);
   }
 });
@@ -61,12 +70,22 @@ admin.post("/prompts/refine", async (c) => {
   if (!c.env.DEEPSEEK_API_KEY?.trim()) return c.json({ error: "请先配置 DeepSeek 密钥" }, 503);
   const body = await c.req.json();
   const prompt = body?.prompt;
-  if (body?.consent !== true || typeof prompt !== "string" || !prompt.trim() || prompt.length > 2000)
+  if (
+    body?.consent !== true ||
+    typeof prompt !== "string" ||
+    !prompt.trim() ||
+    prompt.length > 2000
+  )
     return c.json({ error: "请输入 1 至 2000 字符并确认发送至 DeepSeek" }, 422);
   try {
     return c.json(await refine(c.env, prompt.trim()));
   } catch {
-    return c.json({ error: "未获得完整润色结果，原文已保留。请求可能已经计费，系统未重试。" }, 502);
+    return c.json(
+      {
+        error: "未获得完整润色结果，原文已保留。请求可能已经计费，系统未重试。",
+      },
+      502,
+    );
   }
 });
 admin.post("/compute", async (c) => {
@@ -135,7 +154,12 @@ admin.get("/jobs", async (c) => {
   )
     .bind(...args)
     .all<
-      Job & { cursor: number; estimate: number | null; currency: string | null; channel: string | null }
+      Job & {
+        cursor: number;
+        estimate: number | null;
+        currency: string | null;
+        channel: string | null;
+      }
     >();
   return c.json({
     next: results.length > 40 ? results[39].cursor : null,
@@ -169,9 +193,9 @@ admin.post("/apps/:app/:action", async (c) => {
   let row;
   const token =
     "cs_live_" +
-    Array.from(crypto.getRandomValues(new Uint8Array(32)), (x) => x.toString(16).padStart(2, "0")).join(
-      "",
-    );
+    Array.from(crypto.getRandomValues(new Uint8Array(32)), (x) =>
+      x.toString(16).padStart(2, "0"),
+    ).join("");
   if (action === "create" || action === "quota") {
     const { daily, active } = await c.req.json();
     if (
@@ -210,7 +234,10 @@ admin.post("/apps/:app/:action", async (c) => {
       .first();
   }
   if (!row) return c.json({ error: "找不到应用或操作" }, 404);
-  return c.json({ id: app, ...(action === "create" || action === "rotate" ? { key: token } : {}) });
+  return c.json({
+    id: app,
+    ...(action === "create" || action === "rotate" ? { key: token } : {}),
+  });
 });
 admin.get("/workflows/:slug", async (c) =>
   c.json({ versions: await history(c.env, c.req.param("slug")) }),
@@ -281,5 +308,7 @@ admin.post("/workflows/:slug/activate", async (c) => {
   )
     .bind(version, enabled ? 1 : 0, slug, previous, slug, version)
     .first();
-  return changed ? c.json({ slug, version, enabled }) : c.json({ error: "版本已变化，请刷新" }, 409);
+  return changed
+    ? c.json({ slug, version, enabled })
+    : c.json({ error: "版本已变化，请刷新" }, 409);
 });
